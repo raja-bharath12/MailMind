@@ -4,8 +4,8 @@
   "description": "Smart mail & SMS deadline reminders with morning checks, completion follow-ups, and Work Done reports.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#F3F6FB",
-  "theme_color": "#3B5BDB",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
   "icons": [
     {
       "src": "/icon.svg",

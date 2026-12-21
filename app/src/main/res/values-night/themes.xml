@@ -16,6 +16,8 @@
         <item name="colorError">@color/color_error</item>
         <item name="colorErrorContainer">@color/color_error_container</item>
         <item name="colorOnErrorContainer">@color/color_on_error_container</item>
+        <item name="android:statusBarColor">@color/color_surface</item>
+        <item name="android:navigationBarColor">@color/color_surface</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
     </style>

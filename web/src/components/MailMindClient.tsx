@@ -208,6 +208,16 @@ function userInitialOf(user: SessionUser): string {
   return source ? source[0].toUpperCase() : "U";
 }
 
+function detectMobileBrowser(): boolean {
+  if (typeof window === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return true;
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia("(max-width: 760px) and (pointer: coarse)").matches;
+  }
+  return false;
+}
+
 export default function MailMindClient({ user }: { user: SessionUser }) {
   const [tab, setTab] = useState<TabKey>("work");
   const [reminders, setReminders] = useState<ReminderDTO[]>([]);
@@ -239,6 +249,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [workDone, setWorkDone] = useState<WorkDoneResponse | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [dark, setDark] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
   const autoSyncedRef = useRef(false);
   const stopSyncRef = useRef(false);
   const syncRunningRef = useRef(false);
@@ -885,7 +896,29 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   useEffect(() => {
     if (dark) document.documentElement.setAttribute("data-theme", "dark");
     else document.documentElement.removeAttribute("data-theme");
+    const themeHex = dark ? "#0C1323" : "#FFFFFF";
+    const metas = document.querySelectorAll('meta[name="theme-color"]');
+    if (metas.length > 0) {
+      metas.forEach((m) => m.setAttribute("content", themeHex));
+    } else {
+      const meta = document.createElement("meta");
+      meta.name = "theme-color";
+      meta.content = themeHex;
+      document.head.appendChild(meta);
+    }
   }, [dark]);
+
+  useEffect(() => {
+    const update = () => setIsMobile(detectMobileBrowser());
+    update();
+    const mq = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 760px) and (pointer: coarse)") : null;
+    if (mq?.addEventListener) {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
 
   async function patchReminder(id: number, action: "done" | "snooze_1h" | "reopen") {
     const res = await fetch(`/api/reminders/${id}`, {
@@ -1170,18 +1203,28 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             </>
           )}
           {mailUrl && (
-            <>
-              <a className="btn btn-primary" href={mailUrl} target="_blank" rel="noopener noreferrer">
-                Go to Mail
-              </a>
+            isMobile ? (
               <button
                 type="button"
-                className="btn"
+                className="btn btn-primary"
                 onClick={() => void openMailViewer(r.sourceType, r.sourceId, r.externalId, r.subject || r.title, r.id)}
               >
-                Preview
+                Go to Mail
               </button>
-            </>
+            ) : (
+              <>
+                <a className="btn btn-primary" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                  Go to Mail
+                </a>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void openMailViewer(r.sourceType, r.sourceId, r.externalId, r.subject || r.title, r.id)}
+                >
+                  Preview
+                </button>
+              </>
+            )
           )}
           <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(r.id)}>Remove</button>
         </div>
@@ -1392,19 +1435,30 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   <div className="sync-banner-actions">
                     {(() => {
                       const secUrl = getGmailUrl(s.sourceType, s.sourceId, s.externalId);
-                      return secUrl ? (
-                        <a className="btn btn-primary btn-sm" href={secUrl} target="_blank" rel="noopener noreferrer">
+                      if (!secUrl) return null;
+                      return isMobile ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void openMailViewer(s.sourceType, s.sourceId, s.externalId, s.subject || s.title, s.id)}
+                        >
                           Go to Mail
-                        </a>
-                      ) : null;
+                        </button>
+                      ) : (
+                        <>
+                          <a className="btn btn-primary btn-sm" href={secUrl} target="_blank" rel="noopener noreferrer">
+                            Go to Mail
+                          </a>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void openMailViewer(s.sourceType, s.sourceId, s.externalId, s.subject || s.title, s.id)}
+                          >
+                            Preview
+                          </button>
+                        </>
+                      );
                     })()}
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void openMailViewer(s.sourceType, s.sourceId, s.externalId, s.subject || s.title, s.id)}
-                    >
-                      Preview
-                    </button>
                     <button
                       type="button"
                       className="btn btn-danger-ghost btn-sm"
@@ -1597,16 +1651,28 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           )}
                           {mailUrl && (
                             <div className="push" style={{ display: "flex", gap: 6 }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
-                              >
-                                Preview
-                              </button>
-                              <a className="btn btn-primary btn-sm" href={mailUrl} target="_blank" rel="noopener noreferrer">
-                                Go to Mail
-                              </a>
+                              {isMobile ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
+                                >
+                                  Go to Mail
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
+                                  >
+                                    Preview
+                                  </button>
+                                  <a className="btn btn-primary btn-sm" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                                    Go to Mail
+                                  </a>
+                                </>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1698,18 +1764,28 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                               <button className="btn btn-wa" onClick={() => void patchReminder(n.reminderId!, "done")}>Yes, Done</button>
                               <button className="btn" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>Snooze 1h</button>
                               {mailUrl && linked && (
-                                <>
-                                  <a className="btn btn-primary" href={mailUrl} target="_blank" rel="noopener noreferrer">
-                                    Go to Mail
-                                  </a>
+                                isMobile ? (
                                   <button
                                     type="button"
-                                    className="btn"
+                                    className="btn btn-primary"
                                     onClick={() => void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id)}
                                   >
-                                    Preview
+                                    Go to Mail
                                   </button>
-                                </>
+                                ) : (
+                                  <>
+                                    <a className="btn btn-primary" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                                      Go to Mail
+                                    </a>
+                                    <button
+                                      type="button"
+                                      className="btn"
+                                      onClick={() => void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id)}
+                                    >
+                                      Preview
+                                    </button>
+                                  </>
+                                )
                               )}
                               <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(n.reminderId!)}>Remove</button>
                             </>
@@ -1960,15 +2036,28 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   <button className="btn btn-wa btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "done")}>Yes, Done</button>
                   <button className="btn btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "snooze_1h")}>+1h</button>
                   {mailUrl && (
-                    <a
-                      className="btn btn-primary btn-sm"
-                      href={mailUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => setToasts((prev) => prev.filter((x) => x.id !== activeToast.id))}
-                    >
-                      Go to Mail
-                    </a>
+                    isMobile && linked ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          setToasts((prev) => prev.filter((x) => x.id !== activeToast.id));
+                          void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id);
+                        }}
+                      >
+                        Go to Mail
+                      </button>
+                    ) : (
+                      <a
+                        className="btn btn-primary btn-sm"
+                        href={mailUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => setToasts((prev) => prev.filter((x) => x.id !== activeToast.id))}
+                      >
+                        Go to Mail
+                      </a>
+                    )
                   )}
                   <button className="btn btn-danger-ghost btn-sm push" onClick={() => void removeReminder(activeToast.reminderId!)}>Remove</button>
                 </div>
@@ -2001,9 +2090,17 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
       {/* Instant in-app email reader modal (fetched live, never stored in DB) */}
       {mailDetail && mailDetail.open && (
-        <div className="modal-backdrop" onClick={() => setMailDetail(null)}>
+        <div className="modal-backdrop mail-modal-backdrop" onClick={() => setMailDetail(null)}>
           <div className="mail-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
             <div className="mail-modal-head">
+              <button
+                type="button"
+                className="mail-back-btn"
+                aria-label="Back to MailMind"
+                onClick={() => setMailDetail(null)}
+              >
+                &larr; Back
+              </button>
               <h2>{mailDetail.subject}</h2>
               <button
                 type="button"
