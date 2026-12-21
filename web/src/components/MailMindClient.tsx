@@ -896,7 +896,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   useEffect(() => {
     if (dark) document.documentElement.setAttribute("data-theme", "dark");
     else document.documentElement.removeAttribute("data-theme");
-    const themeHex = dark ? "#0C1323" : "#FFFFFF";
+    document.documentElement.style.colorScheme = dark ? "dark" : "light";
+    const themeHex = dark ? "#111A2E" : "#FFFFFF";
     const metas = document.querySelectorAll('meta[name="theme-color"]');
     if (metas.length > 0) {
       metas.forEach((m) => m.setAttribute("content", themeHex));
@@ -2187,7 +2188,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   </button>
                 </>
               )}
-              {mailDetail.gmailExactUrl && (
+              {!isMobile && mailDetail.gmailExactUrl && (
                 <a
                   className="btn btn-primary"
                   href={mailDetail.gmailExactUrl}
@@ -2197,7 +2198,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   Open in Gmail
                 </a>
               )}
-              {mailDetail.gmailThreadUrl && mailDetail.gmailThreadUrl !== mailDetail.gmailExactUrl && (
+              {!isMobile && mailDetail.gmailThreadUrl && mailDetail.gmailThreadUrl !== mailDetail.gmailExactUrl && (
                 <a
                   className="btn"
                   href={mailDetail.gmailThreadUrl}
