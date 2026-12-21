@@ -3,28 +3,99 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   createSessionCookieValue,
   getAppOrigin,
-  OAUTH_STATE_COOKIE_NAME,
-  SESSION_COOKIE_NAME
+  getOAuthStateCookieName,
+  getSessionCookieName,
+  readOAuthStateCookieFromRequest,
+  SESSION_TTL_SECONDS
 } from "@/lib/auth";
-import { encryptToken } from "@/lib/crypto";
+import {
+  buildTokenAad,
+  decryptOAuthTransaction,
+  encryptToken,
+  timingSafeEqualStrings
+} from "@/lib/crypto";
 import { getSql } from "@/lib/db";
+import { verifyGoogleIdToken } from "@/lib/jwt";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { getClientIpHashSource, withNoStore } from "@/lib/security";
+
+const GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+
+interface OAuthTx {
+  state: string;
+  codeVerifier: string;
+  nonce: string;
+  exp: number;
+}
+
+function clearOAuthCookie(response: NextResponse, isHttps: boolean) {
+  response.cookies.set(getOAuthStateCookieName(isHttps), "", {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: "lax",
+    path: "/",
+    maxAge: 0
+  });
+}
+
+function redirectWithAuthError(origin: string, code: string, isHttps: boolean): NextResponse {
+  const res = NextResponse.redirect(`${origin}/?authError=${encodeURIComponent(code)}`);
+  clearOAuthCookie(res, isHttps);
+  return withNoStore(res);
+}
 
 export async function GET(request: NextRequest) {
   const origin = getAppOrigin(request);
+  const isHttps = origin.startsWith("https://");
+
+  const ip = getClientIpHashSource(request);
+  const rl = checkRateLimit("auth_callback", ip, 20, 60_000);
+  if (!rl.allowed) {
+    const res = redirectWithAuthError(origin, "rate_limited", isHttps);
+    res.headers.set("Retry-After", String(rl.retryAfterSeconds));
+    return res;
+  }
+
+  const oauthError = request.nextUrl.searchParams.get("error");
+  if (oauthError) {
+    metric("mailmind.auth.callback", 1, { outcome: "oauth_denied" });
+    return redirectWithAuthError(origin, oauthError === "access_denied" ? "access_denied" : "callback_error", isHttps);
+  }
+
   const code = request.nextUrl.searchParams.get("code");
   const state = request.nextUrl.searchParams.get("state");
-  const expectedState = request.cookies.get(OAUTH_STATE_COOKIE_NAME)?.value;
+  const encryptedTx = readOAuthStateCookieFromRequest(request);
+  const rawTx = encryptedTx ? decryptOAuthTransaction(encryptedTx) : null;
 
-  if (!code || !state || !expectedState || state !== expectedState) {
+  let tx: OAuthTx | null = null;
+  if (rawTx) {
+    try {
+      tx = JSON.parse(rawTx) as OAuthTx;
+    } catch {
+      tx = null;
+    }
+  }
+
+  if (
+    !code ||
+    !state ||
+    !tx ||
+    !tx.state ||
+    !tx.codeVerifier ||
+    !tx.nonce ||
+    typeof tx.exp !== "number" ||
+    tx.exp < Date.now() ||
+    !timingSafeEqualStrings(state, tx.state)
+  ) {
     metric("mailmind.auth.callback", 1, { outcome: "invalid_state" });
-    return NextResponse.redirect(`${origin}/?authError=invalid_state`);
+    return redirectWithAuthError(origin, "invalid_state", isHttps);
   }
 
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
   if (!clientId || !clientSecret) {
     metric("mailmind.auth.callback", 1, { outcome: "misconfigured" });
-    return NextResponse.redirect(`${origin}/?authError=server_config`);
+    return redirectWithAuthError(origin, "server_config", isHttps);
   }
 
   try {
@@ -36,55 +107,59 @@ export async function GET(request: NextRequest) {
         client_id: clientId,
         client_secret: clientSecret,
         redirect_uri: `${origin}/api/auth/callback/google`,
-        grant_type: "authorization_code"
+        grant_type: "authorization_code",
+        code_verifier: tx.codeVerifier
       }),
       cache: "no-store"
     });
     if (!tokenRes.ok) {
       metric("mailmind.auth.callback", 1, { outcome: "token_exchange_failed" });
-      return NextResponse.redirect(`${origin}/?authError=token_exchange`);
+      return redirectWithAuthError(origin, "token_exchange", isHttps);
     }
 
     const tokenData = (await tokenRes.json()) as {
       access_token?: string;
       refresh_token?: string;
+      id_token?: string;
+      scope?: string;
     };
-    if (!tokenData.access_token) {
-      return NextResponse.redirect(`${origin}/?authError=no_access_token`);
+    if (!tokenData.access_token || !tokenData.id_token) {
+      metric("mailmind.auth.callback", 1, { outcome: "missing_tokens" });
+      return redirectWithAuthError(origin, "no_access_token", isHttps);
     }
 
-    const userRes = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-      headers: { Authorization: `Bearer ${tokenData.access_token}` },
-      cache: "no-store"
-    });
-    if (!userRes.ok) {
-      return NextResponse.redirect(`${origin}/?authError=userinfo_failed`);
+    const grantedScopes = new Set((tokenData.scope ?? "").split(/\s+/).filter(Boolean));
+    if (!grantedScopes.has(GMAIL_READONLY_SCOPE)) {
+      metric("mailmind.auth.callback", 1, { outcome: "scope_denied" });
+      return redirectWithAuthError(origin, "scope_denied", isHttps);
     }
-    const profile = (await userRes.json()) as {
-      sub?: string;
-      email?: string;
-      name?: string;
-    };
-    if (!profile.sub || !profile.email) {
-      return NextResponse.redirect(`${origin}/?authError=missing_profile`);
+
+    // Cryptographically verify RS256 ID token signature, issuer, audience, expiry, email verification, and OIDC nonce.
+    const verified = await verifyGoogleIdToken(tokenData.id_token, clientId, tx.nonce);
+    if (!verified) {
+      metric("mailmind.auth.callback", 1, { outcome: "invalid_id_token" });
+      return redirectWithAuthError(origin, "token_exchange", isHttps);
     }
 
     const now = Date.now();
     const sql = getSql();
     await sql`
       INSERT INTO users (id, email, display_name, created_at, updated_at)
-      VALUES (${profile.sub}, ${profile.email}, ${profile.name ?? ""}, ${now}, ${now})
+      VALUES (${verified.sub}, ${verified.email}, ${verified.name}, ${now}, ${now})
       ON CONFLICT (id) DO UPDATE SET
         email = EXCLUDED.email,
         display_name = EXCLUDED.display_name,
         updated_at = EXCLUDED.updated_at
     `;
 
-    const encryptedRefresh = tokenData.refresh_token ? encryptToken(tokenData.refresh_token) : null;
+    const encryptedRefresh = tokenData.refresh_token
+      ? encryptToken(tokenData.refresh_token, buildTokenAad(verified.sub, verified.email))
+      : null;
+
     if (encryptedRefresh) {
       await sql`
         INSERT INTO google_accounts (user_id, email, display_name, refresh_token_encrypted, enabled, needs_reconnect, last_sync_millis)
-        VALUES (${profile.sub}, ${profile.email}, ${profile.name ?? ""}, ${encryptedRefresh}, TRUE, FALSE, 0)
+        VALUES (${verified.sub}, ${verified.email}, ${verified.name}, ${encryptedRefresh}, TRUE, FALSE, 0)
         ON CONFLICT (user_id, email) DO UPDATE SET
           display_name = EXCLUDED.display_name,
           refresh_token_encrypted = EXCLUDED.refresh_token_encrypted,
@@ -93,7 +168,7 @@ export async function GET(request: NextRequest) {
     } else {
       await sql`
         INSERT INTO google_accounts (user_id, email, display_name, enabled, needs_reconnect, last_sync_millis)
-        VALUES (${profile.sub}, ${profile.email}, ${profile.name ?? ""}, TRUE, FALSE, 0)
+        VALUES (${verified.sub}, ${verified.email}, ${verified.name}, TRUE, FALSE, 0)
         ON CONFLICT (user_id, email) DO UPDATE SET
           display_name = EXCLUDED.display_name,
           needs_reconnect = FALSE
@@ -101,24 +176,24 @@ export async function GET(request: NextRequest) {
     }
 
     const cookieValue = createSessionCookieValue({
-      id: profile.sub,
-      email: profile.email,
-      displayName: profile.name ?? ""
+      id: verified.sub,
+      email: verified.email,
+      displayName: verified.name
     });
 
     const response = NextResponse.redirect(`${origin}/`);
-    response.cookies.delete(OAUTH_STATE_COOKIE_NAME);
-    response.cookies.set(SESSION_COOKIE_NAME, cookieValue, {
+    clearOAuthCookie(response, isHttps);
+    response.cookies.set(getSessionCookieName(isHttps), cookieValue, {
       httpOnly: true,
-      secure: origin.startsWith("https://"),
+      secure: isHttps,
       sameSite: "lax",
       path: "/",
-      maxAge: 14 * 24 * 60 * 60
+      maxAge: SESSION_TTL_SECONDS
     });
     metric("mailmind.auth.callback", 1, { outcome: "success" });
-    return response;
+    return withNoStore(response);
   } catch {
     metric("mailmind.auth.callback", 1, { outcome: "error" });
-    return NextResponse.redirect(`${origin}/?authError=callback_error`);
+    return redirectWithAuthError(origin, "callback_error", isHttps);
   }
 }

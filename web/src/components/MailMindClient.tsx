@@ -277,6 +277,19 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     window.location.href = "/";
   }
 
+  async function deleteAccount() {
+    const confirmed = window.confirm(
+      "Disconnect Google, revoke MailMind's access, and permanently delete all your saved reminders and notifications?"
+    );
+    if (!confirmed) return;
+    const res = await fetch("/api/account", { method: "DELETE" });
+    if (res.ok) {
+      window.location.href = "/";
+    } else {
+      setSyncError("Could not delete account data right now. Please try again.");
+    }
+  }
+
   const now = Date.now();
   const counts = { today: 0, week: 0, later: 0, overdue: 0, done: 0 };
   reminders.forEach((r) => { counts[bucketOf(r, now)]++; });
@@ -327,6 +340,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           {dark ? "Light mode" : "Dark mode"}
         </button>
         <button className="nav-btn" onClick={() => void signOut()}>Sign out ({user.displayName || user.email})</button>
+        <button className="nav-btn" style={{ color: "var(--high-fg)" }} onClick={() => void deleteAccount()}>Delete account &amp; data</button>
       </aside>
 
       <div className="main">
@@ -488,6 +502,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               <button className="btn" onClick={() => setDark((d) => !d)}>{dark ? "Light mode" : "Dark mode"}</button>
             </div>
             <button className="btn btn-danger-ghost" style={{ width: "100%", marginTop: 10 }} onClick={() => void signOut()}>Sign out</button>
+            <button className="btn btn-danger-ghost" style={{ width: "100%", marginTop: 6 }} onClick={() => { setMoreOpen(false); void deleteAccount(); }}>Delete account &amp; data</button>
           </div>
         </div>
       )}

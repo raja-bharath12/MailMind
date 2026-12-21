@@ -1,12 +1,14 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
 import { authenticateRequest } from "@/lib/auth";
 import { getSql } from "@/lib/db";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 import type { AlertKind, NotificationDTO, Priority, SourceType } from "@/lib/types";
 
 export async function GET(request: NextRequest) {
   const user = await authenticateRequest(request);
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
   const sql = getSql();
   const rows = (await sql`
@@ -30,23 +32,40 @@ export async function GET(request: NextRequest) {
     isRead: Boolean(r.is_read)
   }));
 
-  return NextResponse.json({ notifications });
+  return jsonNoStore({ notifications });
 }
 
 export async function PATCH(request: NextRequest) {
+  if (!verifySameOriginCsrf(request)) {
+    return jsonNoStore({ error: "Forbidden" }, { status: 403 });
+  }
   const user = await authenticateRequest(request);
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
-  const body = (await request.json()) as { action?: "mark_all_read" | "clear_read" | "mark_read"; id?: number };
+  const rl = checkRateLimit("notifications_mutate", user.id, 60, 60_000);
+  if (!rl.allowed) {
+    const res = jsonNoStore({ error: "Rate limit exceeded" }, { status: 429 });
+    res.headers.set("Retry-After", String(rl.retryAfterSeconds));
+    return res;
+  }
+
+  let body: { action?: "mark_all_read" | "clear_read" | "mark_read"; id?: number };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonNoStore({ error: "Invalid JSON payload" }, { status: 400 });
+  }
   const sql = getSql();
 
   if (body.action === "mark_all_read") {
     await sql`UPDATE notifications SET is_read = TRUE WHERE user_id = ${user.id} AND is_read = FALSE`;
   } else if (body.action === "clear_read") {
     await sql`DELETE FROM notifications WHERE user_id = ${user.id} AND is_read = TRUE`;
-  } else if (body.action === "mark_read" && body.id) {
-    await sql`UPDATE notifications SET is_read = TRUE WHERE id = ${body.id} AND user_id = ${user.id}`;
+  } else if (body.action === "mark_read" && Number.isInteger(body.id) && Number(body.id) > 0) {
+    await sql`UPDATE notifications SET is_read = TRUE WHERE id = ${Number(body.id)} AND user_id = ${user.id}`;
+  } else {
+    return jsonNoStore({ error: "Invalid notification action" }, { status: 400 });
   }
-  return NextResponse.json({ ok: true });
+  return jsonNoStore({ ok: true });
 }

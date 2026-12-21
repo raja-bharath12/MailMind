@@ -1,10 +1,12 @@
 import { metric } from "@vercel/functions";
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
 import { analyzeEmailMessage } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
-import { decryptToken } from "@/lib/crypto";
+import { buildTokenAad, decryptToken, encryptToken } from "@/lib/crypto";
 import { getSql } from "@/lib/db";
 import { fetchRecentGmailMessages, refreshGoogleAccessToken } from "@/lib/gmail";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 
 function classifyError(error: unknown): string {
   const msg = error instanceof Error ? error.message : "";
@@ -18,9 +20,19 @@ function classifyError(error: unknown): string {
 
 export async function POST(request: NextRequest) {
   const startedAt = performance.now();
+  if (!verifySameOriginCsrf(request)) {
+    return jsonNoStore({ error: "Forbidden" }, { status: 403 });
+  }
   const user = await authenticateRequest(request);
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const rl = checkRateLimit("sync", user.id, 6, 60_000);
+  if (!rl.allowed) {
+    const res = jsonNoStore({ error: "Rate limit exceeded", errorCode: "rate_limited" }, { status: 429 });
+    res.headers.set("Retry-After", String(rl.retryAfterSeconds));
+    return res;
   }
 
   try {
@@ -32,7 +44,7 @@ export async function POST(request: NextRequest) {
     `) as Array<{ id: number; email: string; refresh_token_encrypted: string | null }>;
 
     if (accounts.length === 0) {
-      return NextResponse.json({
+      return jsonNoStore({
         ok: false,
         scanned: 0,
         added: 0,
@@ -49,13 +61,25 @@ export async function POST(request: NextRequest) {
 
     for (const account of accounts) {
       if (!account.refresh_token_encrypted) {
-        await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id}`;
+        await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
         failedAccounts.push(account.email);
         errorCodes.push("missing_refresh_token");
         continue;
       }
       try {
-        const refreshToken = decryptToken(account.refresh_token_encrypted);
+        const aad = buildTokenAad(user.id, account.email);
+        const { plaintext: refreshToken, needsReencrypt } = decryptToken(account.refresh_token_encrypted, aad);
+
+        // Transparently upgrade any pre-v2 encrypted token to v2 (HKDF-SHA256 + AES-256-GCM + AAD).
+        if (needsReencrypt) {
+          const upgraded = encryptToken(refreshToken, aad);
+          await sql`
+            UPDATE google_accounts
+            SET refresh_token_encrypted = ${upgraded}
+            WHERE id = ${account.id} AND user_id = ${user.id}
+          `;
+        }
+
         const accessToken = await refreshGoogleAccessToken(refreshToken);
         const messages = await fetchRecentGmailMessages(accessToken, 35);
         scanned += messages.length;
@@ -93,18 +117,22 @@ export async function POST(request: NextRequest) {
             `;
             added++;
           } else if (existing[0].source_deleted !== analyzed.sourceDeleted) {
-            await sql`UPDATE reminders SET source_deleted = ${analyzed.sourceDeleted} WHERE id = ${existing[0].id}`;
+            await sql`
+              UPDATE reminders
+              SET source_deleted = ${analyzed.sourceDeleted}
+              WHERE id = ${existing[0].id} AND user_id = ${user.id}
+            `;
           }
         }
 
         await sql`
           UPDATE google_accounts
           SET last_sync_millis = ${now}, needs_reconnect = FALSE
-          WHERE id = ${account.id}
+          WHERE id = ${account.id} AND user_id = ${user.id}
         `;
       } catch (err) {
         const code = classifyError(err);
-        await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id}`;
+        await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
         failedAccounts.push(account.email);
         errorCodes.push(code);
       }
@@ -112,7 +140,7 @@ export async function POST(request: NextRequest) {
 
     const ok = failedAccounts.length < accounts.length;
     metric("mailmind.sync.runs", 1, { outcome: failedAccounts.length ? "partial" : "success" });
-    return NextResponse.json({
+    return jsonNoStore({
       ok,
       scanned,
       matched,
@@ -122,7 +150,7 @@ export async function POST(request: NextRequest) {
     });
   } catch {
     metric("mailmind.sync.runs", 1, { outcome: "error" });
-    return NextResponse.json({ error: "Sync failed", errorCode: "sync_failed" }, { status: 500 });
+    return jsonNoStore({ error: "Sync failed", errorCode: "sync_failed" }, { status: 500 });
   } finally {
     metric("mailmind.sync.duration_ms", performance.now() - startedAt);
   }

@@ -1,7 +1,8 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
 import { categoryLabel } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
 import { getSql } from "@/lib/db";
+import { jsonNoStore } from "@/lib/security";
 import type { TaskCategory } from "@/lib/types";
 
 function toYmd(ms: number): string {
@@ -12,12 +13,20 @@ function toYmd(ms: number): string {
 export async function GET(request: NextRequest) {
   const user = await authenticateRequest(request);
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
-  const range = request.nextUrl.searchParams.get("range") ?? "day";
-  const value = request.nextUrl.searchParams.get("value") ?? toYmd(Date.now());
-  const now = Date.now();
+  const rawRange = request.nextUrl.searchParams.get("range") ?? "day";
+  const range = rawRange === "month" || rawRange === "year" ? rawRange : "day";
+  const today = toYmd(Date.now());
+  const rawValue = request.nextUrl.searchParams.get("value") ?? "";
+  const value =
+    range === "month"
+      ? (/^\d{4}-\d{2}$/.test(rawValue) ? rawValue : today.slice(0, 7))
+      : range === "year"
+        ? (/^\d{4}$/.test(rawValue) ? rawValue : today.slice(0, 4))
+        : (/^\d{4}-\d{2}-\d{2}$/.test(rawValue) ? rawValue : today);
 
+  const now = Date.now();
   const sql = getSql();
   const rows = (await sql`
     SELECT id, title, task_category, status, deadline_millis
@@ -28,8 +37,8 @@ export async function GET(request: NextRequest) {
 
   const tasks = rows.filter((r) => {
     const ymd = toYmd(Number(r.deadline_millis));
-    if (range === "month") return ymd.slice(0, 7) === value.slice(0, 7);
-    if (range === "year") return ymd.slice(0, 4) === value.slice(0, 4);
+    if (range === "month") return ymd.slice(0, 7) === value;
+    if (range === "year") return ymd.slice(0, 4) === value;
     return ymd === value;
   });
 
@@ -74,7 +83,7 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  return NextResponse.json({
+  return jsonNoStore({
     range,
     value,
     total,

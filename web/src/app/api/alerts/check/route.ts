@@ -1,16 +1,27 @@
 import { metric } from "@vercel/functions";
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
 import { buildFollowupQuestion, buildMorningMessage, computeMorning630Millis } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
 import { getSql } from "@/lib/db";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 import type { AlertKind, NotificationDTO, Priority, SourceType, TaskCategory } from "@/lib/types";
 
 const FOLLOWUP_DELAY_MS = 15 * 60 * 1000;
 
 export async function POST(request: NextRequest) {
+  if (!verifySameOriginCsrf(request)) {
+    return jsonNoStore({ error: "Forbidden" }, { status: 403 });
+  }
   const user = await authenticateRequest(request);
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
+  }
+  const rl = checkRateLimit("alerts_check", user.id, 30, 60_000);
+  if (!rl.allowed) {
+    const res = jsonNoStore({ error: "Rate limit exceeded" }, { status: 429 });
+    res.headers.set("Retry-After", String(rl.retryAfterSeconds));
+    return res;
   }
 
   const sql = getSql();
@@ -53,7 +64,7 @@ export async function POST(request: NextRequest) {
           ? buildMorningMessage(category, title, dueLabel)
           : `Reminder due at ${dueLabel}${sender ? ` (${sender})` : ""}.`;
 
-      await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id}`;
+      await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
       const rows = (await sql`
         INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
         VALUES (${user.id}, ${id}, ${kind}, ${title}, ${sender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
@@ -77,7 +88,7 @@ export async function POST(request: NextRequest) {
     const followAt = Math.max(deadlineMillis, customAt) + FOLLOWUP_DELAY_MS;
     if (followupEnabled && followAt <= now && notifiedFollowupAt < followAt) {
       const message = buildFollowupQuestion(category, title);
-      await sql`UPDATE reminders SET notified_followup_at = ${now} WHERE id = ${id}`;
+      await sql`UPDATE reminders SET notified_followup_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
       const rows = (await sql`
         INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
         VALUES (${user.id}, ${id}, 'FOLLOWUP', ${title}, ${sender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
@@ -102,5 +113,5 @@ export async function POST(request: NextRequest) {
   if (triggered.length > 0) {
     metric("mailmind.alerts.triggered", triggered.length, { outcome: "success" });
   }
-  return NextResponse.json({ triggered });
+  return jsonNoStore({ triggered });
 }

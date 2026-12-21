@@ -1,14 +1,16 @@
-import { NextResponse } from "next/server";
 import { isDbConfigured } from "@/lib/db";
+import { jsonNoStore } from "@/lib/security";
 
 export async function GET() {
-  return NextResponse.json({
+  const sessionSecret = process.env.SESSION_SECRET?.trim() ?? "";
+  const encKey = process.env.TOKEN_ENCRYPTION_KEY?.trim() ?? "";
+  return jsonNoStore({
     ok: true,
     databaseConfigured: isDbConfigured(),
     googleClientConfigured: Boolean(process.env.GOOGLE_CLIENT_ID?.trim()),
     googleSecretConfigured: Boolean(process.env.GOOGLE_CLIENT_SECRET?.trim()),
-    sessionConfigured: Boolean(process.env.SESSION_SECRET?.trim()),
-    encryptionConfigured: Boolean(process.env.TOKEN_ENCRYPTION_KEY?.trim()),
+    sessionConfigured: sessionSecret.length >= 32,
+    encryptionConfigured: encKey.length >= 32,
     appUrlConfigured: Boolean(process.env.NEXT_PUBLIC_APP_URL?.trim())
   });
 }

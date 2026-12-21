@@ -16,7 +16,9 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
+import okhttp3.ConnectionSpec;
 import okhttp3.OkHttpClient;
+import okhttp3.TlsVersion;
 import retrofit2.Call;
 import retrofit2.Response;
 import retrofit2.Retrofit;
@@ -32,8 +34,17 @@ public class GmailClient {
     private final GmailApiService apiService;
 
     public GmailClient() {
-        // Never attach body/header logging interceptors: tokens and email text must not be logged.
+        if (!Constants.GMAIL_BASE_URL.startsWith("https://")) {
+            throw new IllegalStateException("Gmail API endpoint must use HTTPS");
+        }
+        // Enforce TLS 1.2 / 1.3 only and disable automatic cross-origin redirects; never log tokens or email text.
+        ConnectionSpec modernTls = new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+                .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
+                .build();
         OkHttpClient okHttpClient = new OkHttpClient.Builder()
+                .connectionSpecs(Collections.singletonList(modernTls))
+                .followRedirects(false)
+                .followSslRedirects(false)
                 .connectTimeout(Constants.HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .readTimeout(Constants.HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .writeTimeout(Constants.HTTP_TIMEOUT_SECONDS, TimeUnit.SECONDS)

@@ -6,6 +6,9 @@ export const dynamic = "force-dynamic";
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
   server_config: "Sign-in is temporarily unavailable. Please try again shortly.",
   invalid_state: "Your sign-in session expired. Please try again.",
+  access_denied: "Google sign-in was cancelled. Click below whenever you are ready.",
+  scope_denied: "Read-only Gmail permission is required to find your upcoming deadlines.",
+  rate_limited: "Too many sign-in attempts. Please wait a minute and try again.",
   token_exchange: "We could not complete sign-in with Google. Please try again.",
   no_access_token: "We could not complete sign-in with Google. Please try again.",
   userinfo_failed: "We could not load your Google account details. Please try again.",

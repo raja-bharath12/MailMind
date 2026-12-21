@@ -1,10 +1,23 @@
 import { metric } from "@vercel/functions";
 import crypto from "crypto";
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
 import { classifyTaskCategory, looksLikeOtp } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
 import { getSql } from "@/lib/db";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 import type { Priority, ReminderDTO, TaskCategory } from "@/lib/types";
+
+const ALLOWED_CATEGORIES = new Set<TaskCategory>([
+  "ASSESSMENT",
+  "INTERVIEW",
+  "PAYMENT",
+  "MEETING",
+  "IMPORTANT_WORK"
+]);
+const ALLOWED_PRIORITIES = new Set<Priority>(["HIGH", "MEDIUM", "LOW"]);
+const MIN_DEADLINE_MS = Date.UTC(2020, 0, 1);
+const MAX_DEADLINE_MS = Date.UTC(2100, 0, 1);
 
 function mapRow(row: Record<string, unknown>): ReminderDTO {
   return {
@@ -36,7 +49,7 @@ function mapRow(row: Record<string, unknown>): ReminderDTO {
 export async function GET(request: NextRequest) {
   const user = await authenticateRequest(request);
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
   const sql = getSql();
   const rows = (await sql`
@@ -46,15 +59,26 @@ export async function GET(request: NextRequest) {
     ORDER BY score DESC, deadline_millis ASC
   `) as Record<string, unknown>[];
 
-  return NextResponse.json({ reminders: rows.map(mapRow) });
+  return jsonNoStore({ reminders: rows.map(mapRow) });
 }
 
 export async function POST(request: NextRequest) {
+  if (!verifySameOriginCsrf(request)) {
+    return jsonNoStore({ error: "Forbidden" }, { status: 403 });
+  }
   const user = await authenticateRequest(request);
   if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
-  const body = (await request.json()) as {
+
+  const rl = checkRateLimit("reminders_create", user.id, 30, 60_000);
+  if (!rl.allowed) {
+    const res = jsonNoStore({ error: "Rate limit exceeded" }, { status: 429 });
+    res.headers.set("Retry-After", String(rl.retryAfterSeconds));
+    return res;
+  }
+
+  let body: {
     title?: string;
     sender?: string;
     sourceType?: "MANUAL" | "SMS";
@@ -68,28 +92,49 @@ export async function POST(request: NextRequest) {
     followupCheckEnabled?: boolean;
     priority?: Priority;
   };
-
-  const title = (body.title ?? "").trim().slice(0, 120);
-  const note = (body.sourceSentence ?? "").trim().slice(0, 200);
-  const deadlineMillis = Number(body.deadlineMillis ?? 0);
-  if (!title || !Number.isFinite(deadlineMillis) || deadlineMillis <= 0) {
-    return NextResponse.json({ error: "Title and valid deadlineMillis are required" }, { status: 400 });
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return jsonNoStore({ error: "Invalid JSON payload" }, { status: 400 });
   }
+
+  const title = typeof body.title === "string" ? body.title.trim().slice(0, 120) : "";
+  const note = typeof body.sourceSentence === "string" ? body.sourceSentence.trim().slice(0, 200) : "";
+  const sender = typeof body.sender === "string" ? body.sender.trim().slice(0, 120) : "";
+  const deadlineMillis = Number(body.deadlineMillis ?? 0);
+  if (!title || !Number.isFinite(deadlineMillis) || deadlineMillis < MIN_DEADLINE_MS || deadlineMillis > MAX_DEADLINE_MS) {
+    return jsonNoStore({ error: "Title and valid deadlineMillis are required" }, { status: 400 });
+  }
+
+  const customRemindAtMillis = Number(body.customRemindAtMillis ?? 0);
+  if (!Number.isFinite(customRemindAtMillis) || customRemindAtMillis < 0 || customRemindAtMillis > MAX_DEADLINE_MS) {
+    return jsonNoStore({ error: "Invalid customRemindAtMillis" }, { status: 400 });
+  }
+
   // Never store OTP-like content, even when synced from an Android SMS build.
-  if (looksLikeOtp(title) || looksLikeOtp(note)) {
-    metric("mailmind.reminders.created", 1, { outcome: "otp_blocked", sourceType: "SMS" });
-    return NextResponse.json({ error: "OTP content is blocked for privacy" }, { status: 400 });
+  if (looksLikeOtp(title) || looksLikeOtp(note) || looksLikeOtp(sender)) {
+    metric("mailmind.reminders.created", 1, { outcome: "otp_blocked", sourceType: body.sourceType === "SMS" ? "SMS" : "MANUAL" });
+    return jsonNoStore({ error: "OTP content is blocked for privacy" }, { status: 400 });
   }
 
   const sourceType = body.sourceType === "SMS" ? "SMS" : "MANUAL";
-  const sourceId = (body.sourceId ?? (sourceType === "SMS" ? "sim-1" : "manual")).slice(0, 80);
-  const externalId = (body.externalId ?? crypto.randomUUID()).slice(0, 120);
+  const sourceId = (typeof body.sourceId === "string" && body.sourceId.trim()
+    ? body.sourceId.trim()
+    : sourceType === "SMS" ? "sim-1" : "manual"
+  ).slice(0, 80);
+  const externalId = (typeof body.externalId === "string" && body.externalId.trim()
+    ? body.externalId.trim()
+    : crypto.randomUUID()
+  ).slice(0, 120);
+
   const taskCategory: TaskCategory =
-    !body.taskCategory || body.taskCategory === "AUTO"
-      ? classifyTaskCategory(title, note)
-      : body.taskCategory;
+    typeof body.taskCategory === "string" && ALLOWED_CATEGORIES.has(body.taskCategory as TaskCategory)
+      ? (body.taskCategory as TaskCategory)
+      : classifyTaskCategory(title, note);
   const priority: Priority =
-    body.priority === "HIGH" || body.priority === "LOW" ? body.priority : "MEDIUM";
+    typeof body.priority === "string" && ALLOWED_PRIORITIES.has(body.priority as Priority)
+      ? (body.priority as Priority)
+      : "MEDIUM";
   const score = priority === "HIGH" ? 90 : priority === "MEDIUM" ? 60 : 30;
   const now = Date.now();
 
@@ -102,8 +147,8 @@ export async function POST(request: NextRequest) {
       is_unsure, source_deleted, created_at
     ) VALUES (
       ${user.id}, ${sourceType}, ${sourceId}, ${externalId}, ${title}, ${taskCategory},
-      ${(body.sender ?? (sourceType === "SMS" ? "SMS" : "Manual reminder")).slice(0, 120)},
-      '', ${note}, ${deadlineMillis}, ${Number(body.customRemindAtMillis ?? 0)},
+      ${sender || (sourceType === "SMS" ? "SMS" : "Manual reminder")},
+      '', ${note}, ${Math.trunc(deadlineMillis)}, ${Math.trunc(customRemindAtMillis)},
       ${body.morningReminderEnabled !== false}, ${body.followupCheckEnabled !== false},
       ${priority}, ${score}, 'ACTIVE', FALSE, FALSE, ${now}
     )
@@ -113,7 +158,7 @@ export async function POST(request: NextRequest) {
 
   metric("mailmind.reminders.created", 1, { outcome: "success", sourceType });
   if (inserted.length === 0) {
-    return NextResponse.json({ ok: true, duplicate: true }, { status: 200 });
+    return jsonNoStore({ ok: true, duplicate: true }, { status: 200 });
   }
-  return NextResponse.json({ reminder: mapRow(inserted[0]) }, { status: 201 });
+  return jsonNoStore({ reminder: mapRow(inserted[0]) }, { status: 201 });
 }

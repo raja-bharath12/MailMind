@@ -1,44 +1,82 @@
 import { cookies } from "next/headers";
 import type { NextRequest } from "next/server";
-import { signValue, verifySignedValue } from "./crypto";
+import { signSessionValue, verifySessionValue } from "./crypto";
 import { getSql } from "./db";
+import { verifyGoogleIdToken } from "./jwt";
 import type { SessionUser } from "./types";
 
 export const SESSION_COOKIE_NAME = "mm_session";
+export const HOST_SESSION_COOKIE_NAME = "__Host-mm_session";
 export const OAUTH_STATE_COOKIE_NAME = "mm_oauth_state";
-const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+export const HOST_OAUTH_STATE_COOKIE_NAME = "__Host-mm_oauth_state";
+
+export const SESSION_TTL_SECONDS = 14 * 24 * 60 * 60;
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 
 interface SessionPayload extends SessionUser {
+  iat: number;
   exp: number;
 }
 
+export function getSessionCookieName(isHttps: boolean): string {
+  return isHttps ? HOST_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
+}
+
+export function getOAuthStateCookieName(isHttps: boolean): string {
+  return isHttps ? HOST_OAUTH_STATE_COOKIE_NAME : OAUTH_STATE_COOKIE_NAME;
+}
+
+export function readSessionCookieFromStore(store: { get(name: string): { value: string } | undefined }): string | undefined {
+  return store.get(HOST_SESSION_COOKIE_NAME)?.value ?? store.get(SESSION_COOKIE_NAME)?.value;
+}
+
+export function readOAuthStateCookieFromRequest(request: NextRequest): string | undefined {
+  return (
+    request.cookies.get(HOST_OAUTH_STATE_COOKIE_NAME)?.value ??
+    request.cookies.get(OAUTH_STATE_COOKIE_NAME)?.value
+  );
+}
+
 export function createSessionCookieValue(user: SessionUser): string {
+  const now = Date.now();
   const payload: SessionPayload = {
     id: user.id,
     email: user.email,
     displayName: user.displayName,
-    exp: Date.now() + SESSION_TTL_MS
+    iat: now,
+    exp: now + SESSION_TTL_MS
   };
-  return signValue(JSON.stringify(payload));
+  return signSessionValue(JSON.stringify(payload));
 }
 
 export function parseSessionCookieValue(raw: string | undefined): SessionUser | null {
   if (!raw) {
     return null;
   }
-  const decoded = verifySignedValue(raw);
+  const decoded = verifySessionValue(raw);
   if (!decoded) {
     return null;
   }
   try {
     const parsed = JSON.parse(decoded) as SessionPayload;
-    if (!parsed.id || !parsed.email || typeof parsed.exp !== "number" || parsed.exp < Date.now()) {
+    const now = Date.now();
+    if (
+      typeof parsed.id !== "string" ||
+      !parsed.id ||
+      typeof parsed.email !== "string" ||
+      !parsed.email ||
+      typeof parsed.exp !== "number" ||
+      typeof parsed.iat !== "number" ||
+      parsed.exp <= now ||
+      parsed.exp > now + SESSION_TTL_MS + 60_000 ||
+      parsed.iat > now + 60_000
+    ) {
       return null;
     }
     return {
       id: parsed.id,
       email: parsed.email,
-      displayName: parsed.displayName ?? ""
+      displayName: typeof parsed.displayName === "string" ? parsed.displayName : ""
     };
   } catch {
     return null;
@@ -47,12 +85,12 @@ export function parseSessionCookieValue(raw: string | undefined): SessionUser | 
 
 export async function getServerSessionUser(): Promise<SessionUser | null> {
   const store = await cookies();
-  return parseSessionCookieValue(store.get(SESSION_COOKIE_NAME)?.value);
+  return parseSessionCookieValue(readSessionCookieFromStore(store));
 }
 
-// Supports both Web (HttpOnly cookie) and Android APK (Authorization: Bearer <Google ID token>).
+// Supports both Web (HttpOnly HMAC-SHA512 cookie) and Android APK (Authorization: Bearer <Google ID token> verified via RS256 JWKS).
 export async function authenticateRequest(request: NextRequest): Promise<SessionUser | null> {
-  const cookieUser = parseSessionCookieValue(request.cookies.get(SESSION_COOKIE_NAME)?.value);
+  const cookieUser = parseSessionCookieValue(readSessionCookieFromStore(request.cookies));
   if (cookieUser) {
     return cookieUser;
   }
@@ -68,34 +106,24 @@ export async function authenticateRequest(request: NextRequest): Promise<Session
   }
 
   try {
-    const res = await fetch(
-      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
-      { cache: "no-store" }
-    );
-    if (!res.ok) {
-      return null;
-    }
-    const info = (await res.json()) as {
-      sub?: string;
-      email?: string;
-      name?: string;
-      aud?: string;
-      email_verified?: string;
-    };
-    if (info.aud !== expectedClientId || !info.sub || !info.email || info.email_verified !== "true") {
+    const verified = await verifyGoogleIdToken(idToken, expectedClientId);
+    if (!verified) {
       return null;
     }
     const now = Date.now();
     const sql = getSql();
     await sql`
       INSERT INTO users (id, email, display_name, created_at, updated_at)
-      VALUES (${info.sub}, ${info.email}, ${info.name ?? ""}, ${now}, ${now})
-      ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, display_name = EXCLUDED.display_name, updated_at = EXCLUDED.updated_at
+      VALUES (${verified.sub}, ${verified.email}, ${verified.name}, ${now}, ${now})
+      ON CONFLICT (id) DO UPDATE SET
+        email = EXCLUDED.email,
+        display_name = EXCLUDED.display_name,
+        updated_at = EXCLUDED.updated_at
     `;
     return {
-      id: info.sub,
-      email: info.email,
-      displayName: info.name ?? ""
+      id: verified.sub,
+      email: verified.email,
+      displayName: verified.name
     };
   } catch {
     return null;
