@@ -61,7 +61,7 @@ export async function GET(
       return jsonNoStore({ ok: false, errorCode: "not_found" }, { status: 404 });
     }
 
-    const authParam = `?authuser=${encodeURIComponent(account.email)}`;
+    const authParam = `?authuser=${encodeURIComponent(account.email)}&nocheckbrowser`;
     const gmailThreadUrl = `https://mail.google.com/mail/${authParam}#all/${encodeURIComponent(detail.threadId)}`;
     const gmailExactUrl = detail.rfc822MessageId
       ? `https://mail.google.com/mail/${authParam}#search/${encodeURIComponent(`rfc822msgid:${detail.rfc822MessageId}`)}`

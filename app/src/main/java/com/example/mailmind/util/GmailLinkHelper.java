@@ -33,8 +33,8 @@ public final class GmailLinkHelper {
         }
         String email = item.sourceId == null ? "" : item.sourceId.trim();
         String authParam = (!email.isEmpty() && email.contains("@"))
-                ? "?authuser=" + Uri.encode(email)
-                : "";
+                ? "?authuser=" + Uri.encode(email) + "&nocheckbrowser"
+                : "?nocheckbrowser";
         return "https://mail.google.com/mail/" + authParam + "#all/" + Uri.encode(item.externalId.trim());
     }
 

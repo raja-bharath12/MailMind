@@ -158,7 +158,10 @@ function getGmailUrl(sourceType: string, sourceId: string, externalId: string): 
   const cleanId = externalId.trim();
   if (!/^[a-zA-Z0-9_-]{6,64}$/.test(cleanId)) return null;
   const email = sourceId.trim();
-  const authParam = email && email.includes("@") ? `?authuser=${encodeURIComponent(email)}` : "";
+  // nocheckbrowser forces the current standard Gmail web UI instead of legacy/basic views.
+  const authParam = email && email.includes("@")
+    ? `?authuser=${encodeURIComponent(email)}&nocheckbrowser`
+    : "?nocheckbrowser";
   return `https://mail.google.com/mail/${authParam}#all/${encodeURIComponent(cleanId)}`;
 }
 
@@ -1160,13 +1163,18 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             </>
           )}
           {mailUrl && (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void openMailViewer(r.sourceType, r.sourceId, r.externalId, r.subject || r.title, r.id)}
-            >
-              Go to Mail
-            </button>
+            <>
+              <a className="btn btn-primary" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                Go to Mail
+              </a>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void openMailViewer(r.sourceType, r.sourceId, r.externalId, r.subject || r.title, r.id)}
+              >
+                Preview
+              </button>
+            </>
           )}
           <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(r.id)}>Remove</button>
         </div>
@@ -1375,12 +1383,20 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                     </div>
                   </div>
                   <div className="sync-banner-actions">
+                    {(() => {
+                      const secUrl = getGmailUrl(s.sourceType, s.sourceId, s.externalId);
+                      return secUrl ? (
+                        <a className="btn btn-primary btn-sm" href={secUrl} target="_blank" rel="noopener noreferrer">
+                          Go to Mail
+                        </a>
+                      ) : null;
+                    })()}
                     <button
                       type="button"
                       className="btn btn-sm"
                       onClick={() => void openMailViewer(s.sourceType, s.sourceId, s.externalId, s.subject || s.title, s.id)}
                     >
-                      Go to Mail
+                      Preview
                     </button>
                     <button
                       type="button"
@@ -1573,13 +1589,18 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                             </button>
                           )}
                           {mailUrl && (
-                            <button
-                              type="button"
-                              className="btn btn-sm push"
-                              onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
-                            >
-                              Go to Mail
-                            </button>
+                            <div className="push" style={{ display: "flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
+                              >
+                                Preview
+                              </button>
+                              <a className="btn btn-primary btn-sm" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                                Go to Mail
+                              </a>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1670,13 +1691,18 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                               <button className="btn btn-wa" onClick={() => void patchReminder(n.reminderId!, "done")}>Yes, Done</button>
                               <button className="btn" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>Snooze 1h</button>
                               {mailUrl && linked && (
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  onClick={() => void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id)}
-                                >
-                                  Go to Mail
-                                </button>
+                                <>
+                                  <a className="btn btn-primary" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                                    Go to Mail
+                                  </a>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    onClick={() => void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id)}
+                                  >
+                                    Preview
+                                  </button>
+                                </>
                               )}
                               <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(n.reminderId!)}>Remove</button>
                             </>
@@ -1926,17 +1952,16 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                 <div className="wa-toast-actions" onClick={(e) => e.stopPropagation()}>
                   <button className="btn btn-wa btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "done")}>Yes, Done</button>
                   <button className="btn btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "snooze_1h")}>+1h</button>
-                  {mailUrl && linked && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => {
-                        setToasts((prev) => prev.filter((x) => x.id !== activeToast.id));
-                        void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id);
-                      }}
+                  {mailUrl && (
+                    <a
+                      className="btn btn-primary btn-sm"
+                      href={mailUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setToasts((prev) => prev.filter((x) => x.id !== activeToast.id))}
                     >
                       Go to Mail
-                    </button>
+                    </a>
                   )}
                   <button className="btn btn-danger-ghost btn-sm push" onClick={() => void removeReminder(activeToast.reminderId!)}>Remove</button>
                 </div>

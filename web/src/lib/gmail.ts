@@ -349,9 +349,10 @@ export async function fetchGmailThreadOrMessage(
     const thread = await gmailFetchWithBackoff<{ id?: string; messages?: GmailMessage[] }>(threadUrl, accessToken);
     const msgs = thread.messages ?? [];
     if (msgs.length > 0) {
-      // Pick the latest message in the thread for immediate context (full history via Open in Gmail).
-      const latest = msgs[msgs.length - 1];
-      return parseMessageDetail(latest, msgs.length);
+      // Always sort chronologically so we return the newest (current) message in the thread.
+      const sorted = [...msgs].sort((a, b) => Number(a.internalDate ?? 0) - Number(b.internalDate ?? 0));
+      const latest = sorted[sorted.length - 1];
+      return parseMessageDetail(latest, sorted.length);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
