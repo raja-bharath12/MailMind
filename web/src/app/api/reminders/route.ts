@@ -3,6 +3,7 @@ import crypto from "crypto";
 import { NextRequest } from "next/server";
 import { classifyTaskCategory, looksLikeOtp } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
+import { clampTzOffset, getCategoryGroup, shouldKeepActiveReminder } from "@/lib/categories";
 import { getSql } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
@@ -51,6 +52,8 @@ export async function GET(request: NextRequest) {
   if (!user) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
+  const tzOffset = clampTzOffset(request.nextUrl.searchParams.get("tzOffset"));
+  const now = Date.now();
   const sql = getSql();
   const rows = (await sql`
     SELECT *
@@ -59,7 +62,15 @@ export async function GET(request: NextRequest) {
     ORDER BY score DESC, deadline_millis ASC
   `) as Record<string, unknown>[];
 
-  return jsonNoStore({ reminders: rows.map(mapRow) });
+  const reminders = rows
+    .map(mapRow)
+    .filter((r) => {
+      if (r.status === "DONE") return true;
+      const group = getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence);
+      return shouldKeepActiveReminder(group, r.deadlineMillis, now, tzOffset);
+    });
+
+  return jsonNoStore({ reminders });
 }
 
 export async function POST(request: NextRequest) {

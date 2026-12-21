@@ -2,6 +2,7 @@ import { metric } from "@vercel/functions";
 import { NextRequest } from "next/server";
 import { analyzeEmailMessage } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
+import { clampTzOffset, getCategoryGroup, shouldKeepActiveReminder } from "@/lib/categories";
 import { buildTokenAad, decryptToken, encryptToken } from "@/lib/crypto";
 import { getSql } from "@/lib/db";
 import { fetchGmailPage, GMAIL_ALL_MAIL_QUERY, refreshGoogleAccessToken } from "@/lib/gmail";
@@ -44,7 +45,7 @@ export async function POST(request: NextRequest) {
     return res;
   }
 
-  let body: { pageToken?: string; accountIndex?: number; pageSize?: number } = {};
+  let body: { pageToken?: string; accountIndex?: number; pageSize?: number; tzOffset?: number } = {};
   try {
     const text = await request.text();
     if (text.trim()) {
@@ -53,6 +54,8 @@ export async function POST(request: NextRequest) {
   } catch {
     return jsonNoStore({ error: "Invalid JSON payload", errorCode: "sync_failed" }, { status: 400 });
   }
+
+  const tzOffset = clampTzOffset(body.tzOffset);
 
   const requestedPageToken =
     typeof body.pageToken === "string" && SAFE_PAGE_TOKEN.test(body.pageToken.trim())
@@ -147,6 +150,12 @@ export async function POST(request: NextRequest) {
         for (const msg of page.messages) {
           const analyzed = analyzeEmailMessage(msg);
           if (!analyzed) continue;
+
+          // Keep Work/Other only for present & future dates; keep Billing for past 7 days + present & future.
+          const group = getCategoryGroup(analyzed.taskCategory, analyzed.title, analyzed.subject, analyzed.sourceSentence);
+          if (!shouldKeepActiveReminder(group, analyzed.deadlineMillis, now, tzOffset)) {
+            continue;
+          }
           matched++;
 
           const existing = (await sql`

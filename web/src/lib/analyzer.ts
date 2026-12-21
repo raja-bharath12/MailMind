@@ -31,7 +31,7 @@ const MONTH_NAMES = "(?:jan|january|feb|february|mar|march|apr|april|may|jun|jun
 
 export function classifyTaskCategory(title: string, body: string): TaskCategory {
   const text = `${title} ${body}`.toLowerCase();
-  if (/\b(fee|payment|invoice|emi|bill|billing|renewal|tuition|overdue|expires|subscription|receipt|statement|premium|recharge|rent|electricity|auto-debit|membership)\b/.test(text)) return "PAYMENT";
+  if (/\b(fee|fees|payment|pay now|invoice|emi|bill|billing|renewal|renew|tuition|overdue|expires|subscription|ends soon|ending soon|receipt|statement|premium|recharge|rent|electricity|auto-debit|membership|insurance)\b/.test(text)) return "PAYMENT";
   if (/\b(interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted|hiring|intern|internship)\b/.test(text)) return "INTERVIEW";
   if (/\b(assessment|quiz|exam|assignment|hall ticket|hackathon|coding test|online test|midterm|final exam)\b/.test(text)) return "ASSESSMENT";
   if (/\b(meeting|appointment|demo|webinar|standup|workshop)\b/.test(text)) return "MEETING";

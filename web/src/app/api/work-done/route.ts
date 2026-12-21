@@ -1,37 +1,8 @@
 import { NextRequest } from "next/server";
 import { authenticateRequest } from "@/lib/auth";
+import { clampTzOffset, getCategoryGroup, shiftedDate, shouldKeepActiveReminder, toYmdWithOffset } from "@/lib/categories";
 import { getSql } from "@/lib/db";
 import { jsonNoStore } from "@/lib/security";
-
-function shiftedDate(ms: number, tzOffsetMinutes: number): Date {
-  // getTimezoneOffset() is minutes behind UTC (e.g. -330 for IST UTC+5:30).
-  return new Date(ms - tzOffsetMinutes * 60_000);
-}
-
-function toYmd(ms: number, tzOffsetMinutes: number): string {
-  const d = shiftedDate(ms, tzOffsetMinutes);
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
-}
-
-function groupOf(taskCategory: string, title: string): "work" | "billing" | "other" {
-  const cat = taskCategory.toUpperCase();
-  const lower = title.toLowerCase();
-  if (
-    cat === "PAYMENT" ||
-    /\b(bill|billing|invoice|payment|fee|emi|renewal|subscription|receipt|rent|recharge|statement|premium)\b/.test(lower)
-  ) {
-    return "billing";
-  }
-  if (
-    cat === "ASSESSMENT" ||
-    cat === "INTERVIEW" ||
-    cat === "MEETING" ||
-    /\b(job|intern|hiring|work|project|client|office|task|deadline|submit|report|college|placement|exam|assignment|hackathon|offer|hr|coding|meeting|workshop|webinar)\b/.test(lower)
-  ) {
-    return "work";
-  }
-  return "other";
-}
 
 function matchesPeriod(ymd: string, range: "day" | "month" | "year", value: string): boolean {
   if (range === "month") return ymd.slice(0, 7) === value;
@@ -45,12 +16,11 @@ export async function GET(request: NextRequest) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const rawTz = Number(request.nextUrl.searchParams.get("tzOffset") ?? "0");
-  const tzOffset = Number.isFinite(rawTz) ? Math.max(-840, Math.min(840, Math.trunc(rawTz))) : 0;
+  const tzOffset = clampTzOffset(request.nextUrl.searchParams.get("tzOffset"));
 
   const rawRange = request.nextUrl.searchParams.get("range") ?? "day";
   const range: "day" | "month" | "year" = rawRange === "month" || rawRange === "year" ? rawRange : "day";
-  const today = toYmd(Date.now(), tzOffset);
+  const today = toYmdWithOffset(Date.now(), tzOffset);
   const rawValue = request.nextUrl.searchParams.get("value") ?? "";
   const value =
     range === "month"
@@ -83,11 +53,15 @@ export async function GET(request: NextRequest) {
     .map((r) => {
       const deadlineMillis = Number(r.deadline_millis);
       const completedAtMillis = Number(r.completed_at_millis ?? 0);
+      const group = getCategoryGroup(String(r.task_category), String(r.title));
+      if (r.status === "ACTIVE" && !shouldKeepActiveReminder(group, deadlineMillis, now, tzOffset)) {
+        return null;
+      }
       const doneInPeriod =
         r.status === "DONE" &&
         completedAtMillis > 0 &&
-        matchesPeriod(toYmd(completedAtMillis, tzOffset), range, value);
-      const dueInPeriod = matchesPeriod(toYmd(deadlineMillis, tzOffset), range, value);
+        matchesPeriod(toYmdWithOffset(completedAtMillis, tzOffset), range, value);
+      const dueInPeriod = matchesPeriod(toYmdWithOffset(deadlineMillis, tzOffset), range, value);
       const included = r.status === "DONE" ? doneInPeriod || dueInPeriod : dueInPeriod;
       if (!included) return null;
       const chartMillis = r.status === "DONE" && doneInPeriod ? completedAtMillis : deadlineMillis;
@@ -95,7 +69,7 @@ export async function GET(request: NextRequest) {
         id: Number(r.id),
         title: String(r.title),
         taskCategory: String(r.task_category),
-        group: groupOf(String(r.task_category), String(r.title)),
+        group,
         status: String(r.status),
         deadlineMillis,
         completedAtMillis,

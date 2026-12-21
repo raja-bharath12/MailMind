@@ -1,10 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  DAY_MS,
+  getBillingDaysOverdue,
+  getCategoryGroup,
+  shouldKeepActiveReminder,
+  startOfDayWithOffset,
+  type CategoryGroup
+} from "@/lib/categories";
 import type { NotificationDTO, Priority, ReminderDTO, SessionUser, TaskCategory } from "@/lib/types";
 
-type CategoryTab = "work" | "billing" | "other";
-type ExtraTab = "overdue" | "later" | "done" | "notifications" | "mail";
+type CategoryTab = CategoryGroup;
+type ExtraTab = "done" | "notifications" | "mail";
 type TabKey = CategoryTab | ExtraTab;
 
 interface AccountInfo {
@@ -45,8 +53,6 @@ interface WorkDoneResponse {
   buckets: Array<{ label: string; completed: number; pending: number; overdue: number }>;
   tasks: Array<{ id: number; title: string; taskCategory: string; status: string; deadlineMillis: number; completedAtMillis?: number }>;
 }
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 const CAT_LABELS: Record<string, string> = {
   ASSESSMENT: "Assessment",
@@ -149,28 +155,7 @@ function fmtDayHeading(ymd: string, now: number): string {
 }
 
 function categoryGroupOf(r: ReminderDTO): CategoryTab {
-  const text = `${r.title} ${r.subject} ${r.sourceSentence}`.toLowerCase();
-  if (
-    r.taskCategory === "PAYMENT" ||
-    /\b(bill|billing|invoice|payment|fee|emi|renewal|subscription|receipt|rent|recharge|statement|premium|electricity|insurance|auto-debit|membership)\b/.test(text)
-  ) {
-    return "billing";
-  }
-  if (
-    r.taskCategory === "ASSESSMENT" ||
-    r.taskCategory === "INTERVIEW" ||
-    r.taskCategory === "MEETING" ||
-    /\b(job|intern|hiring|work|project|client|office|task|deadline|submit|report|college|placement|exam|assignment|hackathon|offer|hr|resume|coding|meeting|workshop|webinar)\b/.test(text)
-  ) {
-    return "work";
-  }
-  return "other";
-}
-
-function isInOneWeekWindow(deadlineMillis: number, now: number): boolean {
-  const start = startOfDayMillis(now);
-  const end = start + 7 * DAY_MS;
-  return deadlineMillis >= start && deadlineMillis < end;
+  return getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence);
 }
 
 function userInitialOf(user: SessionUser): string {
@@ -230,8 +215,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [note, setNote] = useState("");
 
   const loadAll = useCallback(async () => {
+    const tzOffset = new Date().getTimezoneOffset();
     const [rRes, nRes] = await Promise.all([
-      fetch("/api/reminders", { cache: "no-store" }),
+      fetch(`/api/reminders?tzOffset=${tzOffset}`, { cache: "no-store" }),
       fetch("/api/notifications", { cache: "no-store" })
     ]);
     if (rRes.ok) {
@@ -256,7 +242,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }, []);
 
   const checkAlerts = useCallback(async () => {
-    const res = await fetch("/api/alerts/check", { method: "POST" });
+    const res = await fetch("/api/alerts/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tzOffset: new Date().getTimezoneOffset() })
+    });
     if (!res.ok) return;
     const data = (await res.json()) as { triggered: NotificationDTO[] };
     if (data.triggered.length > 0) {
@@ -409,7 +399,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           res = await fetch("/api/sync", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ accountIndex, pageToken, pageSize: 25 })
+            body: JSON.stringify({
+              accountIndex,
+              pageToken,
+              pageSize: 25,
+              tzOffset: new Date().getTimezoneOffset()
+            })
           });
           d = (await res.json()) as typeof d;
         } catch {
@@ -592,15 +587,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     if (!pendingFocusId || reminders.length === 0) return;
     const match = reminders.find((r) => r.id === pendingFocusId);
     if (!match) return;
-    const nowMs = Date.now();
-    const targetTab: TabKey =
-      match.status === "DONE"
-        ? "done"
-        : isInOneWeekWindow(match.deadlineMillis, nowMs)
-          ? categoryGroupOf(match)
-          : match.deadlineMillis < startOfDayMillis(nowMs)
-            ? "overdue"
-            : "later";
+    const targetTab: TabKey = match.status === "DONE" ? "done" : categoryGroupOf(match);
     setTab(targetTab);
     setHighlightedId(match.id);
     setPendingFocusId(null);
@@ -704,19 +691,27 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }
 
   const now = Date.now();
-  const weekStart = startOfDayMillis(now);
+  const tzOffset = new Date().getTimezoneOffset();
+  const weekStart = startOfDayWithOffset(now, tzOffset);
   const weekEnd = weekStart + 7 * DAY_MS;
   const weekRangeLabel = `${new Date(weekStart).toLocaleDateString([], { month: "short", day: "numeric" })} – ${new Date(weekEnd - DAY_MS).toLocaleDateString([], { month: "short", day: "numeric" })}`;
 
-  const activeReminders = reminders.filter((r) => r.status === "ACTIVE");
-  const weekActiveReminders = activeReminders.filter((r) => r.deadlineMillis >= weekStart && r.deadlineMillis < weekEnd);
+  // Enforce retention policy on the client too:
+  // - Work / Other (events, assessments, etc.): present & future only.
+  // - Billing: past 7 days overdue (daily reminder) + present & future.
+  const activeReminders = reminders.filter(
+    (r) => r.status === "ACTIVE" && shouldKeepActiveReminder(categoryGroupOf(r), r.deadlineMillis, now, tzOffset)
+  );
+
+  const billingOverdue = activeReminders
+    .filter((r) => categoryGroupOf(r) === "billing" && r.deadlineMillis < weekStart)
+    .sort((a, b) => a.deadlineMillis - b.deadlineMillis);
 
   const counts = {
-    work: weekActiveReminders.filter((r) => categoryGroupOf(r) === "work").length,
-    billing: weekActiveReminders.filter((r) => categoryGroupOf(r) === "billing").length,
-    other: weekActiveReminders.filter((r) => categoryGroupOf(r) === "other").length,
-    overdue: activeReminders.filter((r) => r.deadlineMillis < weekStart).length,
-    later: activeReminders.filter((r) => r.deadlineMillis >= weekEnd).length,
+    work: activeReminders.filter((r) => categoryGroupOf(r) === "work").length,
+    billing: activeReminders.filter((r) => categoryGroupOf(r) === "billing").length,
+    other: activeReminders.filter((r) => categoryGroupOf(r) === "other").length,
+    billingOverdue: billingOverdue.length,
     done: reminders.filter((r) => r.status === "DONE").length
   };
   const unreadCount = notifications.filter((n) => !n.isRead).length;
@@ -725,8 +720,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     work: "Work",
     billing: "Billing",
     other: "Other",
-    overdue: "Overdue",
-    later: "Later",
     notifications: "Notifications",
     done: "Completed",
     mail: "All Mail"
@@ -735,30 +728,32 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const reminderById = new Map(reminders.map((r) => [r.id, r]));
   const isCategoryTab = tab === "work" || tab === "billing" || tab === "other";
 
-  const visibleReminders = (
-    isCategoryTab
-      ? weekActiveReminders.filter((r) => categoryGroupOf(r) === tab)
-      : tab === "overdue"
-        ? activeReminders.filter((r) => r.deadlineMillis < weekStart)
-        : tab === "later"
-          ? activeReminders.filter((r) => r.deadlineMillis >= weekEnd)
-          : tab === "done"
-            ? reminders.filter((r) => r.status === "DONE")
-            : []
-  ).sort((a, b) => a.deadlineMillis - b.deadlineMillis);
+  const tabReminders = isCategoryTab
+    ? activeReminders.filter((r) => categoryGroupOf(r) === tab).sort((a, b) => a.deadlineMillis - b.deadlineMillis)
+    : tab === "done"
+      ? reminders.filter((r) => r.status === "DONE").sort((a, b) => (b.completedAtMillis || b.deadlineMillis) - (a.completedAtMillis || a.deadlineMillis))
+      : [];
+
+  const tabOverdueBilling = tab === "billing" ? billingOverdue : [];
+  const tabThisWeek = isCategoryTab
+    ? tabReminders.filter((r) => r.deadlineMillis >= weekStart && r.deadlineMillis < weekEnd)
+    : [];
+  const tabLater = isCategoryTab
+    ? tabReminders.filter((r) => r.deadlineMillis >= weekEnd)
+    : [];
 
   // Group 1-week schedule chronologically by day for clear day + time planning.
-  const groupedByDay: Array<{ ymd: string; items: ReminderDTO[] }> = [];
-  if (isCategoryTab && visibleReminders.length > 0) {
+  const groupedWeekByDay: Array<{ ymd: string; items: ReminderDTO[] }> = [];
+  if (tabThisWeek.length > 0) {
     const map = new Map<string, ReminderDTO[]>();
-    for (const r of visibleReminders) {
+    for (const r of tabThisWeek) {
       const ymd = toYmd(r.deadlineMillis);
       const list = map.get(ymd) ?? [];
       list.push(r);
       map.set(ymd, list);
     }
     for (const [ymd, items] of map.entries()) {
-      groupedByDay.push({ ymd, items });
+      groupedWeekByDay.push({ ymd, items });
     }
   }
 
@@ -769,11 +764,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         ? { tab: "billing", label: "Billing", count: counts.billing }
         : counts.other > 0 && tab !== "other"
           ? { tab: "other", label: "Other", count: counts.other }
-          : counts.overdue > 0 && tab !== "overdue"
-            ? { tab: "overdue", label: "Overdue", count: counts.overdue }
-            : counts.later > 0 && tab !== "later"
-              ? { tab: "later", label: "Later", count: counts.later }
-              : null;
+          : null;
 
   const activeToast = toasts[0] ?? null;
   const extraToastCount = Math.max(0, toasts.length - 1);
@@ -781,15 +772,30 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
   function renderReminderCard(r: ReminderDTO) {
     const mailUrl = getGmailUrl(r.sourceType, r.sourceId, r.externalId);
+    const group = categoryGroupOf(r);
+    const daysOverdue =
+      r.status === "ACTIVE" && group === "billing"
+        ? getBillingDaysOverdue(r.deadlineMillis, now, tzOffset)
+        : 0;
     return (
       <div
         key={r.id}
         id={`reminder-${r.id}`}
-        className={`rem-card prio-${r.priority} ${highlightedId === r.id ? "highlighted" : ""}`}
+        className={`rem-card prio-${daysOverdue > 0 ? "HIGH" : r.priority} ${highlightedId === r.id ? "highlighted" : ""}`}
       >
         <div className="tags">
-          <span className={`tag ${r.priority}`}>{r.priority}</span>
-          <span className="time-chip">{isCategoryTab ? fmtTime(r.deadlineMillis) : fmtDT(r.deadlineMillis)}</span>
+          {daysOverdue > 0 ? (
+            <span className="tag HIGH">
+              Overdue {daysOverdue} day{daysOverdue === 1 ? "" : "s"} · Daily reminder
+            </span>
+          ) : (
+            <span className={`tag ${r.priority}`}>{r.priority}</span>
+          )}
+          <span className="time-chip">
+            {isCategoryTab && daysOverdue === 0 && r.deadlineMillis < weekEnd
+              ? fmtTime(r.deadlineMillis)
+              : fmtDT(r.deadlineMillis)}
+          </span>
           <span className="tag cat">{CAT_LABELS[r.taskCategory] ?? "Important Work"}</span>
           <span className="tag src">{r.sourceType}</span>
         </div>
@@ -823,10 +829,10 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         <div className="brand">MailMind</div>
         <button className="add-cta" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
 
-        <div className="nav-label">This Week</div>
+        <div className="nav-label">Schedule</div>
         {(["work", "billing", "other"] as CategoryTab[]).map((k) => (
           <button key={k} className={`nav-btn ${tab === k ? "active" : ""}`} onClick={() => setTab(k)}>
-            {tabTitle[k]} <span className="nav-badge">{counts[k]}</span>
+            {tabTitle[k]} <span className={`nav-badge ${k === "billing" && counts.billingOverdue > 0 ? "red" : ""}`}>{counts[k]}</span>
           </button>
         ))}
 
@@ -837,19 +843,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         <button className="nav-btn" onClick={() => setDrawerOpen(true)}>
           Work Done Chart <span className="nav-badge green">{counts.done}</span>
         </button>
-        <button className={`nav-btn ${tab === "mail" ? "active" : ""}`} onClick={() => setTab("mail")}>
-          All Mail
-        </button>
-
-        <div className="nav-label">Archive</div>
-        <button className={`nav-btn ${tab === "overdue" ? "active" : ""}`} onClick={() => setTab("overdue")}>
-          Overdue <span className="nav-badge">{counts.overdue}</span>
-        </button>
-        <button className={`nav-btn ${tab === "later" ? "active" : ""}`} onClick={() => setTab("later")}>
-          Later <span className="nav-badge">{counts.later}</span>
-        </button>
         <button className={`nav-btn ${tab === "done" ? "active" : ""}`} onClick={() => setTab("done")}>
           Completed <span className="nav-badge">{counts.done}</span>
+        </button>
+        <button className={`nav-btn ${tab === "mail" ? "active" : ""}`} onClick={() => setTab("mail")}>
+          All Mail
         </button>
 
         <div className="spacer" />
@@ -896,12 +894,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   <span>All Mail</span>
                 </button>
                 <div className="menu-sep" />
-                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("overdue"); }}>
-                  <span>Overdue</span><span>{counts.overdue}</span>
-                </button>
-                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("later"); }}>
-                  <span>Later (beyond 7 days)</span><span>{counts.later}</span>
-                </button>
                 <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("done"); }}>
                   <span>Completed</span><span>{counts.done}</span>
                 </button>
@@ -929,16 +921,20 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
         <div className="container">
           <div className="stats-grid">
-            <div className="stat-card" onClick={() => setTab("work")}><div className="stat-k">Work (7d)</div><div className="stat-v">{counts.work}</div></div>
-            <div className="stat-card" onClick={() => setTab("billing")}><div className="stat-k">Billing (7d)</div><div className="stat-v">{counts.billing}</div></div>
-            <div className="stat-card" onClick={() => setTab("other")}><div className="stat-k">Other (7d)</div><div className="stat-v">{counts.other}</div></div>
+            <div className="stat-card" onClick={() => setTab("work")}><div className="stat-k">Work</div><div className="stat-v">{counts.work}</div></div>
+            <div className="stat-card" onClick={() => setTab("billing")}><div className="stat-k">Billing</div><div className={`stat-v ${counts.billingOverdue > 0 ? "red" : ""}`}>{counts.billing}</div></div>
+            <div className="stat-card" onClick={() => setTab("other")}><div className="stat-k">Other</div><div className="stat-v">{counts.other}</div></div>
             <div className="stat-card" onClick={() => setDrawerOpen(true)}><div className="stat-k">Work Done</div><div className="stat-v green">{counts.done}</div></div>
           </div>
 
           {isCategoryTab && (
             <div className="week-subtitle">
-              <span>This week&apos;s schedule · {weekRangeLabel}</span>
-              <span>All mail analyzed · showing 7-day plan</span>
+              <span>
+                {tab === "billing"
+                  ? "Past 7 days overdue (daily alerts) + upcoming"
+                  : `Present & upcoming · This week ${weekRangeLabel}`}
+              </span>
+              <span>{tab === "billing" ? "Older than 7 days hidden" : "Past events & assessments skipped"}</span>
             </div>
           )}
 
@@ -1182,20 +1178,26 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                 )}
               </div>
             </>
-          ) : visibleReminders.length === 0 ? (
+          ) : tabReminders.length === 0 ? (
             <div className="empty">
               <h3>
                 {syncing
                   ? "Analyzing your Gmail…"
                   : isCategoryTab
-                    ? `No ${tabTitle[tab].toLowerCase()} deadlines this week`
+                    ? tab === "billing"
+                      ? "No billing due or overdue (last 7 days)"
+                      : `No upcoming ${tabTitle[tab].toLowerCase()} deadlines`
                     : `Nothing in ${tabTitle[tab]}`}
               </h3>
               <p>
                 {syncing
-                  ? "Scanning all your emails to build a clean 1-week schedule."
+                  ? tab === "billing"
+                    ? "Checking recent bills, renewals, and invoices."
+                    : "Scanning Gmail for present and future events and deadlines."
                   : isCategoryTab
-                    ? `Showing only ${weekRangeLabel} so your schedule stays manageable.${alternateBucket ? ` You have ${alternateBucket.count} item${alternateBucket.count === 1 ? "" : "s"} in ${alternateBucket.label}.` : ""}`
+                    ? tab === "billing"
+                      ? `Showing bills due in the last 7 days (with daily alerts) and upcoming.${alternateBucket ? ` You have ${alternateBucket.count} item${alternateBucket.count === 1 ? "" : "s"} in ${alternateBucket.label}.` : ""}`
+                      : `Past events and assessments are skipped automatically.${alternateBucket ? ` You have ${alternateBucket.count} item${alternateBucket.count === 1 ? "" : "s"} in ${alternateBucket.label}.` : ""}`
                     : lastSyncedAt > 0
                       ? `Last synced ${fmtDT(lastSyncedAt)}.`
                       : "Sync your Gmail account or add a reminder manually."}
@@ -1213,20 +1215,46 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               </div>
             </div>
           ) : isCategoryTab ? (
-            groupedByDay.map((group) => (
-              <section key={group.ymd} className="day-group">
-                <div className="day-group-head">
-                  <div>{fmtDayHeading(group.ymd, now)}</div>
-                  <span>{group.items.length} item{group.items.length === 1 ? "" : "s"}</span>
-                </div>
-                <div className="cards-grid">
-                  {group.items.map(renderReminderCard)}
-                </div>
-              </section>
-            ))
+            <>
+              {tabOverdueBilling.length > 0 && (
+                <section className="day-group">
+                  <div className="day-group-head">
+                    <div style={{ color: "var(--high)" }}>Overdue Billing · Last 7 Days</div>
+                    <span>{tabOverdueBilling.length} item{tabOverdueBilling.length === 1 ? "" : "s"} · daily alert</span>
+                  </div>
+                  <div className="cards-grid">
+                    {tabOverdueBilling.map(renderReminderCard)}
+                  </div>
+                </section>
+              )}
+
+              {groupedWeekByDay.map((group) => (
+                <section key={group.ymd} className="day-group">
+                  <div className="day-group-head">
+                    <div>{fmtDayHeading(group.ymd, now)}</div>
+                    <span>{group.items.length} item{group.items.length === 1 ? "" : "s"}</span>
+                  </div>
+                  <div className="cards-grid">
+                    {group.items.map(renderReminderCard)}
+                  </div>
+                </section>
+              ))}
+
+              {tabLater.length > 0 && (
+                <section className="day-group">
+                  <div className="day-group-head">
+                    <div>Upcoming Later</div>
+                    <span>{tabLater.length} item{tabLater.length === 1 ? "" : "s"}</span>
+                  </div>
+                  <div className="cards-grid">
+                    {tabLater.map(renderReminderCard)}
+                  </div>
+                </section>
+              )}
+            </>
           ) : (
             <div className="cards-grid">
-              {visibleReminders.map(renderReminderCard)}
+              {tabReminders.map(renderReminderCard)}
             </div>
           )}
         </div>
