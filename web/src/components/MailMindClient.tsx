@@ -1,10 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { NotificationDTO, Priority, ReminderDTO, SessionUser, TaskCategory } from "@/lib/types";
 
 type ReminderBucket = "today" | "week" | "later" | "overdue" | "done";
 type TabKey = ReminderBucket | "notifications";
+
+interface AccountInfo {
+  id: number;
+  email: string;
+  display_name: string;
+  enabled: boolean;
+  needs_reconnect: boolean;
+  last_sync_millis: string | number;
+}
 
 interface WorkDoneResponse {
   range: "day" | "month" | "year";
@@ -24,6 +33,16 @@ const CAT_LABELS: Record<string, string> = {
   PAYMENT: "Payment",
   MEETING: "Meeting",
   IMPORTANT_WORK: "Important Work"
+};
+
+const SYNC_ERROR_COPY: Record<string, string> = {
+  gmail_api_forbidden: "Gmail API access was denied. Confirm Gmail API is enabled and grant read-only permission.",
+  missing_refresh_token: "Reconnect your Google account so MailMind can read your recent emails.",
+  token_refresh_failed: "Your Google session expired. Please reconnect your account.",
+  token_expired: "Your Google access expired. Please reconnect your account.",
+  rate_limited: "Gmail rate limit reached. Please wait a moment and try syncing again.",
+  no_connected_account: "No Google account is connected yet. Please sign in again.",
+  sync_failed: "Could not sync Gmail right now. Please try again."
 };
 
 function toYmd(ms: number): string {
@@ -52,12 +71,17 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [toasts, setToasts] = useState<NotificationDTO[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [needsReconnect, setNeedsReconnect] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [chartRange, setChartRange] = useState<"day" | "month" | "year">("day");
   const [chartValue, setChartValue] = useState(toYmd(Date.now()));
   const [workDone, setWorkDone] = useState<WorkDoneResponse | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [dark, setDark] = useState(false);
+  const autoSyncedRef = useRef(false);
 
   // Add reminder form state
   const [title, setTitle] = useState("");
@@ -106,15 +130,83 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     }
   }, []);
 
+  const syncGmail = useCallback(async () => {
+    setSyncing(true);
+    setSyncError(null);
+    setStatusMsg("Checking your recent emails for deadlines…");
+    try {
+      const res = await fetch("/api/sync", { method: "POST" });
+      const d = (await res.json()) as {
+        ok?: boolean;
+        scanned?: number;
+        matched?: number;
+        added?: number;
+        errorCode?: string | null;
+      };
+      if (res.ok && d.ok !== false) {
+        const scanned = d.scanned ?? 0;
+        const added = d.added ?? 0;
+        const matched = d.matched ?? added;
+        setNeedsReconnect(false);
+        setLastSyncedAt(Date.now());
+        setStatusMsg(
+          added > 0
+            ? `Scanned ${scanned} emails · added ${added} new deadline${added === 1 ? "" : "s"}`
+            : matched > 0
+              ? `Scanned ${scanned} emails · ${matched} deadline${matched === 1 ? "" : "s"} already synced`
+              : `Scanned ${scanned} recent emails · no upcoming deadlines found`
+        );
+        await loadAll();
+        await checkAlerts();
+      } else {
+        const code = d.errorCode ?? "sync_failed";
+        setSyncError(SYNC_ERROR_COPY[code] ?? SYNC_ERROR_COPY.sync_failed);
+        if (code === "missing_refresh_token" || code === "token_refresh_failed" || code === "token_expired") {
+          setNeedsReconnect(true);
+        }
+        setStatusMsg("");
+      }
+    } catch {
+      setSyncError(SYNC_ERROR_COPY.sync_failed);
+      setStatusMsg("");
+    } finally {
+      setSyncing(false);
+    }
+  }, [loadAll, checkAlerts]);
+
   useEffect(() => {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => undefined);
     }
     void loadAll();
     void checkAlerts();
+
+    // Auto-sync once on first sign-in (or when account has never synced yet).
+    if (!autoSyncedRef.current) {
+      autoSyncedRef.current = true;
+      void (async () => {
+        try {
+          const meRes = await fetch("/api/auth/me", { cache: "no-store" });
+          if (!meRes.ok) return;
+          const meData = (await meRes.json()) as { accounts?: AccountInfo[] };
+          const accounts = meData.accounts ?? [];
+          if (accounts.some((a) => a.needs_reconnect)) {
+            setNeedsReconnect(true);
+          }
+          const latestSync = accounts.reduce((max, a) => Math.max(max, Number(a.last_sync_millis || 0)), 0);
+          setLastSyncedAt(latestSync);
+          if (accounts.length > 0 && latestSync === 0) {
+            await syncGmail();
+          }
+        } catch {
+          // Ignore transient status fetch failure.
+        }
+      })();
+    }
+
     const timer = setInterval(() => void checkAlerts(), 30000);
     return () => clearInterval(timer);
-  }, [loadAll, checkAlerts]);
+  }, [loadAll, checkAlerts, syncGmail]);
 
   useEffect(() => {
     if (drawerOpen) {
@@ -126,24 +218,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     if (dark) document.documentElement.setAttribute("data-theme", "dark");
     else document.documentElement.removeAttribute("data-theme");
   }, [dark]);
-
-  async function syncGmail() {
-    setSyncing(true);
-    setStatusMsg("Syncing Gmail…");
-    try {
-      const res = await fetch("/api/sync", { method: "POST" });
-      if (res.ok) {
-        const d = (await res.json()) as { scanned: number; added: number };
-        setStatusMsg(`Scanned ${d.scanned} emails · added ${d.added}`);
-        await loadAll();
-        await checkAlerts();
-      } else {
-        setStatusMsg("Sync failed");
-      }
-    } finally {
-      setSyncing(false);
-    }
-  }
 
   async function patchReminder(id: number, action: "done" | "snooze_1h" | "reopen") {
     await fetch(`/api/reminders/${id}`, {
@@ -253,7 +327,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           {dark ? "Light mode" : "Dark mode"}
         </button>
         <button className="nav-btn" onClick={() => void signOut()}>Sign out ({user.displayName || user.email})</button>
-        {statusMsg && <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "8px 12px" }}>{statusMsg}</div>}
       </aside>
 
       <div className="main">
@@ -270,6 +343,26 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             <div className="stat-card" onClick={() => setDrawerOpen(true)}><div className="stat-k">Work Done</div><div className="stat-v green">{counts.done}</div></div>
           </div>
 
+          {syncError && (
+            <div className="sync-banner error" role="alert">
+              <span>{syncError}</span>
+              {needsReconnect ? (
+                <a className="btn btn-primary" href="/api/auth/google">Reconnect</a>
+              ) : (
+                <button className="btn" onClick={() => void syncGmail()} disabled={syncing}>Retry</button>
+              )}
+            </div>
+          )}
+
+          {!syncError && (syncing || statusMsg) && (
+            <div className="sync-banner">
+              <span>{statusMsg}</span>
+              {!syncing && (
+                <button className="btn" onClick={() => void syncGmail()}>Sync again</button>
+              )}
+            </div>
+          )}
+
           {tab === "notifications" ? (
             <>
               {notifications.length > 0 && (
@@ -279,7 +372,16 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               )}
               <div className="cards-grid">
                 {notifications.length === 0 ? (
-                  <div className="empty"><h3>No alerts yet</h3><p>Scheduled 6:30 AM morning reminders and completion checks appear here when due.</p></div>
+                  <div className="empty">
+                    <h3>No alerts yet</h3>
+                    <p>Scheduled 6:30 AM morning reminders and completion checks appear here when due.</p>
+                    <div className="empty-actions">
+                      <button className="btn btn-primary" onClick={() => void syncGmail()} disabled={syncing}>
+                        {syncing ? "Syncing…" : "Sync Gmail"}
+                      </button>
+                      <button className="btn" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
+                    </div>
+                  </div>
                 ) : (
                   notifications.map((n) => (
                     <div key={n.id} className={`rem-card prio-${n.kind === "FOLLOWUP" ? "HIGH" : "LOW"} ${n.isRead ? "" : "unread"}`}>
@@ -306,7 +408,22 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           ) : (
             <div className="cards-grid">
               {visibleReminders.length === 0 ? (
-                <div className="empty"><h3>You&apos;re all caught up</h3><p>Sync Gmail or add a reminder from the sidebar.</p></div>
+                <div className="empty">
+                  <h3>{syncing ? "Checking your Gmail…" : "You\u2019re all caught up"}</h3>
+                  <p>
+                    {syncing
+                      ? "Scanning your recent emails for upcoming deadlines."
+                      : lastSyncedAt > 0
+                        ? `Last synced ${fmtDT(lastSyncedAt)}. Check Overdue, Later, or add a reminder.`
+                        : "Sync your Gmail account or add a reminder manually."}
+                  </p>
+                  <div className="empty-actions">
+                    <button className="btn btn-primary" onClick={() => void syncGmail()} disabled={syncing}>
+                      {syncing ? "Syncing…" : "Sync Gmail"}
+                    </button>
+                    <button className="btn" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
+                  </div>
+                </div>
               ) : (
                 visibleReminders.map((r) => (
                   <div key={r.id} className={`rem-card prio-${r.priority}`}>
@@ -346,8 +463,34 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         <button className={`bnav-btn ${tab === "week" ? "active" : ""}`} onClick={() => setTab("week")}>Week</button>
         <button className={`bnav-btn ${tab === "notifications" ? "active" : ""}`} onClick={() => setTab("notifications")}>Alerts{unreadCount ? ` (${unreadCount})` : ""}</button>
         <button className="bnav-btn" onClick={() => setDrawerOpen(true)}>Chart</button>
-        <button className="bnav-btn" onClick={() => setAddOpen(true)}>Add</button>
+        <button className={`bnav-btn ${moreOpen ? "active" : ""}`} onClick={() => setMoreOpen(true)}>More</button>
       </nav>
+
+      {/* Mobile More sheet */}
+      {moreOpen && (
+        <div className="sheet-backdrop" onClick={() => setMoreOpen(false)}>
+          <div className="sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-head">
+              <div>
+                <strong>{user.displayName || "Account"}</strong>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{user.email}</div>
+              </div>
+              <button className="btn" onClick={() => setMoreOpen(false)}>Close</button>
+            </div>
+            <div className="sheet-grid">
+              <button className="btn btn-primary" onClick={() => { setMoreOpen(false); setAddOpen(true); }}>+ Set Reminder</button>
+              <button className="btn" onClick={() => { setMoreOpen(false); void syncGmail(); }} disabled={syncing}>{syncing ? "Syncing…" : "Sync Gmail"}</button>
+              <button className="btn" onClick={() => { setTab("later"); setMoreOpen(false); }}>Later ({counts.later})</button>
+              <button className="btn" onClick={() => { setTab("overdue"); setMoreOpen(false); }}>Overdue ({counts.overdue})</button>
+              <button className="btn" onClick={() => { setTab("done"); setMoreOpen(false); }}>Completed ({counts.done})</button>
+              <button className="btn" onClick={() => { setDrawerOpen(true); setMoreOpen(false); }}>Work Done Chart</button>
+              <button className="btn" onClick={() => { if ("Notification" in window) void Notification.requestPermission(); setMoreOpen(false); }}>Enable alerts</button>
+              <button className="btn" onClick={() => setDark((d) => !d)}>{dark ? "Light mode" : "Dark mode"}</button>
+            </div>
+            <button className="btn btn-danger-ghost" style={{ width: "100%", marginTop: 10 }} onClick={() => void signOut()}>Sign out</button>
+          </div>
+        </div>
+      )}
 
       {/* Slide-out Work Done drawer */}
       {drawerOpen && (

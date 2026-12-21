@@ -2,13 +2,17 @@ import type { Priority, TaskCategory } from "./types";
 
 const STRONG_KEYWORDS = [
   "urgent", "deadline", "last date", "due date", "due by", "submit", "submission",
-  "interview", "exam", "viva", "payment", "invoice", "emi", "renewal",
-  "expires", "expiring", "overdue", "hall ticket", "fee reminder", "bill due"
+  "interview", "exam", "viva", "assessment", "quiz", "payment", "invoice", "emi",
+  "renewal", "expires", "expiring", "overdue", "hall ticket", "fee reminder",
+  "bill due", "action required", "valid till", "valid until", "shortlisted",
+  "coding test", "online test", "round 1", "round 2"
 ];
 
 const WEAK_KEYWORDS = [
-  "due", "meeting", "register", "registration", "appointment",
-  "reminder", "schedule", "confirm", "delivery", "assignment", "notice"
+  "due", "meeting", "register", "registration", "appointment", "reminder",
+  "schedule", "confirm", "delivery", "assignment", "notice", "apply",
+  "application", "slot", "hackathon", "workshop", "webinar", "session",
+  "event", "task", "test", "fee", "before", "expires on", "closing soon"
 ];
 
 const MONTH_INDEX: Record<string, number> = {
@@ -23,13 +27,14 @@ const WEEKDAY_INDEX: Record<string, number> = {
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MONTH_NAMES = "(?:jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)";
 
 export function classifyTaskCategory(title: string, body: string): TaskCategory {
   const text = `${title} ${body}`.toLowerCase();
-  if (/interview|hr round|screening|placement drive|viva/.test(text)) return "INTERVIEW";
-  if (/assessment|quiz|exam|test|assignment|lab|hall ticket|submit/.test(text)) return "ASSESSMENT";
-  if (/fee|payment|invoice|emi|bill|renewal|tuition|overdue/.test(text)) return "PAYMENT";
-  if (/meeting|appointment|demo|session|webinar|standup/.test(text)) return "MEETING";
+  if (/interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted/.test(text)) return "INTERVIEW";
+  if (/assessment|quiz|exam|test|assignment|lab|hall ticket|submit|hackathon/.test(text)) return "ASSESSMENT";
+  if (/fee|payment|invoice|emi|bill|renewal|tuition|overdue|expires|subscription/.test(text)) return "PAYMENT";
+  if (/meeting|appointment|demo|session|webinar|standup|workshop|event/.test(text)) return "MEETING";
   return "IMPORTANT_WORK";
 }
 
@@ -92,12 +97,30 @@ function parseTimeHint(sentence: string): { hour: number; minute: number; inferr
   return { hour: 17, minute: 0, inferred: true };
 }
 
+function buildRolloverDate(
+  year: number,
+  monthIndex: number,
+  day: number,
+  hour: number,
+  minute: number,
+  hasExplicitYear: boolean,
+  anchorMillis: number
+): number | null {
+  if (monthIndex < 0 || monthIndex > 11 || day < 1 || day > 31) return null;
+  const d = new Date(year, monthIndex, day, hour, minute, 0, 0);
+  if (d.getMonth() !== monthIndex || d.getDate() !== day) return null;
+  if (!hasExplicitYear && d.getTime() < anchorMillis - 7 * DAY_MS) {
+    d.setFullYear(d.getFullYear() + 1);
+  }
+  return d.getTime();
+}
+
 function parseDateInSentence(sentence: string, anchorMillis: number): { deadlineMillis: number; isUnsure: boolean } | null {
   const lower = sentence.toLowerCase();
   const anchor = new Date(anchorMillis);
   const { hour, minute, inferred } = parseTimeHint(sentence);
 
-  if (/\btoday\b/.test(lower)) {
+  if (/\btoday\b|\btonight\b|\bby eod\b/.test(lower)) {
     const d = new Date(anchor);
     d.setHours(hour, minute, 0, 0);
     return { deadlineMillis: d.getTime(), isUnsure: inferred };
@@ -109,9 +132,9 @@ function parseDateInSentence(sentence: string, anchorMillis: number): { deadline
     return { deadlineMillis: d.getTime(), isUnsure: inferred };
   }
 
-  const nextDay = lower.match(/\bnext\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/);
-  if (nextDay) {
-    const targetDow = WEEKDAY_INDEX[nextDay[1]];
+  const weekdayMatch = lower.match(/\b(?:next|this|on|by)\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/);
+  if (weekdayMatch) {
+    const targetDow = WEEKDAY_INDEX[weekdayMatch[1]];
     const d = new Date(anchor);
     let diff = (targetDow - d.getDay() + 7) % 7;
     if (diff === 0) diff = 7;
@@ -123,36 +146,53 @@ function parseDateInSentence(sentence: string, anchorMillis: number): { deadline
   // ISO yyyy-mm-dd
   const iso = sentence.match(/\b(20\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])\b/);
   if (iso) {
-    const d = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), hour, minute, 0, 0);
-    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+    const millis = buildRolloverDate(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), hour, minute, true, anchorMillis);
+    if (millis !== null) return { deadlineMillis: millis, isUnsure: inferred };
   }
 
-  // DD/MM(/YYYY) — flag ambiguous when both parts <= 12 and unequal.
-  const slash = sentence.match(/\b(0?[1-9]|[12]\d|3[01])\/(0?[1-9]|1[0-2])(?:\/(\d{2,4}))?\b/);
-  if (slash) {
-    const first = Number(slash[1]);
-    const second = Number(slash[2]);
-    const yearRaw = slash[3] ? Number(slash[3]) : anchor.getFullYear();
+  // DD/MM(/YYYY), DD-MM(/YYYY), or DD.MM(/YYYY)
+  const numeric = sentence.match(/\b(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])(?:[\/.\-](\d{2,4}))?\b/);
+  if (numeric) {
+    const first = Number(numeric[1]);
+    const second = Number(numeric[2]);
+    const hasYear = Boolean(numeric[3]);
+    const yearRaw = numeric[3] ? Number(numeric[3]) : anchor.getFullYear();
     const year = yearRaw < 100 ? 2000 + yearRaw : yearRaw;
-    const d = new Date(year, second - 1, first, hour, minute, 0, 0);
-    if (!slash[3] && d.getTime() < anchorMillis - 7 * DAY_MS) {
-      d.setFullYear(d.getFullYear() + 1);
+    const millis = buildRolloverDate(year, second - 1, first, hour, minute, hasYear, anchorMillis);
+    if (millis !== null) {
+      const ambiguous = first <= 12 && second <= 12 && first !== second;
+      return { deadlineMillis: millis, isUnsure: ambiguous || inferred };
     }
-    const ambiguous = first <= 12 && second <= 12 && first !== second;
-    return { deadlineMillis: d.getTime(), isUnsure: ambiguous || inferred };
   }
 
-  // Month name + day (e.g. "Dec 28" or "28 December 2026")
-  const md = lower.match(/\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\s+(\d{1,2})(?:,?\s+(20\d{2}))?\b/);
+  // Month name + day (e.g. "Dec 28", "Dec 28th, 2026")
+  const md = lower.match(new RegExp(`\\b(${MONTH_NAMES})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?\\b`));
   if (md) {
-    const month = MONTH_INDEX[md[1]];
-    const day = Number(md[2]);
-    const year = md[3] ? Number(md[3]) : anchor.getFullYear();
-    const d = new Date(year, month, day, hour, minute, 0, 0);
-    if (!md[3] && d.getTime() < anchorMillis - 7 * DAY_MS) {
-      d.setFullYear(d.getFullYear() + 1);
-    }
-    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+    const millis = buildRolloverDate(
+      md[3] ? Number(md[3]) : anchor.getFullYear(),
+      MONTH_INDEX[md[1]],
+      Number(md[2]),
+      hour,
+      minute,
+      Boolean(md[3]),
+      anchorMillis
+    );
+    if (millis !== null) return { deadlineMillis: millis, isUnsure: inferred };
+  }
+
+  // Day + Month name (e.g. "28 Dec", "28th December 2026")
+  const dm = lower.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_NAMES})(?:,?\\s+(20\\d{2}))?\\b`));
+  if (dm) {
+    const millis = buildRolloverDate(
+      dm[3] ? Number(dm[3]) : anchor.getFullYear(),
+      MONTH_INDEX[dm[2]],
+      Number(dm[1]),
+      hour,
+      minute,
+      Boolean(dm[3]),
+      anchorMillis
+    );
+    if (millis !== null) return { deadlineMillis: millis, isUnsure: inferred };
   }
 
   return null;

@@ -18,7 +18,7 @@ interface GmailMessage {
   payload?: GmailPayload;
 }
 
-const GMAIL_INITIAL_QUERY = "newer_than:30d -category:promotions -category:social";
+const GMAIL_INITIAL_QUERY = "newer_than:30d -in:trash -in:spam -category:promotions -category:social";
 
 export async function refreshGoogleAccessToken(refreshToken: string): Promise<string> {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
@@ -105,12 +105,12 @@ function findPart(payload: GmailPayload | undefined, targetMime: string): string
   return "";
 }
 
-export async function fetchRecentGmailMessages(accessToken: string, maxResults = 25) {
+export async function fetchRecentGmailMessages(accessToken: string, maxResults = 35) {
   const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(
     GMAIL_INITIAL_QUERY
   )}&maxResults=${maxResults}`;
   const list = await gmailFetchWithBackoff<{ messages?: Array<{ id: string }> }>(listUrl, accessToken);
-  const refs = list.messages ?? [];
+  const refs = (list.messages ?? []).filter((r) => Boolean(r.id));
   const results: Array<{
     externalId: string;
     sender: string;
@@ -120,26 +120,32 @@ export async function fetchRecentGmailMessages(accessToken: string, maxResults =
     labels: string[];
   }> = [];
 
-  for (const ref of refs) {
-    if (!ref.id) continue;
-    const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`;
-    const msg = await gmailFetchWithBackoff<GmailMessage>(msgUrl, accessToken);
-    const headers = msg.payload?.headers ?? [];
-    const headerVal = (name: string) =>
-      headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value?.trim() ?? "";
+  const BATCH_SIZE = 5;
+  for (let i = 0; i < refs.length; i += BATCH_SIZE) {
+    const slice = refs.slice(i, i + BATCH_SIZE);
+    const batch = await Promise.all(
+      slice.map(async (ref) => {
+        const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`;
+        const msg = await gmailFetchWithBackoff<GmailMessage>(msgUrl, accessToken);
+        const headers = msg.payload?.headers ?? [];
+        const headerVal = (name: string) =>
+          headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value?.trim() ?? "";
 
-    const plain = findPart(msg.payload, "text/plain");
-    const html = plain ? "" : findPart(msg.payload, "text/html");
-    const body = plain || (html ? stripHtml(html) : (msg.snippet ?? ""));
-    const internalDate = Number(msg.internalDate ?? "0");
-    results.push({
-      externalId: msg.id,
-      sender: headerVal("From"),
-      subject: headerVal("Subject"),
-      body,
-      receivedAtMillis: internalDate > 0 ? internalDate : Date.now(),
-      labels: msg.labelIds ?? []
-    });
+        const plain = findPart(msg.payload, "text/plain");
+        const html = plain ? "" : findPart(msg.payload, "text/html");
+        const body = plain || (html ? stripHtml(html) : (msg.snippet ?? ""));
+        const internalDate = Number(msg.internalDate ?? "0");
+        return {
+          externalId: msg.id,
+          sender: headerVal("From"),
+          subject: headerVal("Subject"),
+          body,
+          receivedAtMillis: internalDate > 0 ? internalDate : Date.now(),
+          labels: msg.labelIds ?? []
+        };
+      })
+    );
+    results.push(...batch);
   }
   return results;
 }
