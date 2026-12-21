@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { authenticateRequest } from "@/lib/auth";
+import { clampTzOffset, shouldShowInAlerts } from "@/lib/categories";
 import { getSql } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
@@ -10,11 +11,18 @@ export async function GET(request: NextRequest) {
   if (!user) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
+  const tzOffset = clampTzOffset(request.nextUrl.searchParams.get("tzOffset"));
+  const now = Date.now();
   const selectedAccount = (request.nextUrl.searchParams.get("account") ?? "").trim().toLowerCase();
   const isPrimaryAccount = !selectedAccount || selectedAccount === user.email.toLowerCase();
   const sql = getSql();
   const rows = (await sql`
-    SELECT n.*, r.source_id AS linked_source_id, r.source_type AS linked_source_type
+    SELECT n.*,
+      r.source_id AS linked_source_id,
+      r.source_type AS linked_source_type,
+      r.task_category AS linked_task_category,
+      r.subject AS linked_subject,
+      r.status AS linked_status
     FROM notifications n
     LEFT JOIN reminders r ON r.id = n.reminder_id AND r.user_id = n.user_id
     WHERE n.user_id = ${user.id}
@@ -22,14 +30,30 @@ export async function GET(request: NextRequest) {
     LIMIT 150
   `) as Record<string, unknown>[];
 
+  // Show only active alerts for:
+  // 1. Current date due mail
+  // 2. Day-before (tomorrow) billing / payment / e-bill / delivery / bus booking
+  // 3. Overdue billing items within the past 7 days
   const filtered = rows.filter((r) => {
-    if (!selectedAccount) return true;
-    const srcType = String(r.linked_source_type ?? r.source_type ?? "");
-    const srcId = String(r.linked_source_id ?? "").toLowerCase();
-    if (srcType === "EMAIL") {
-      return !srcId || srcId === selectedAccount;
+    if (selectedAccount) {
+      const srcType = String(r.linked_source_type ?? r.source_type ?? "");
+      const srcId = String(r.linked_source_id ?? "").toLowerCase();
+      if (srcType === "EMAIL") {
+        if (srcId && srcId !== selectedAccount) return false;
+      } else if (!isPrimaryAccount) {
+        return false;
+      }
     }
-    return isPrimaryAccount;
+    const status = String(r.linked_status ?? "ACTIVE");
+    if (status === "DONE" || status === "DISMISSED") return false;
+    return shouldShowInAlerts(
+      String(r.linked_task_category ?? "IMPORTANT_WORK"),
+      String(r.title ?? ""),
+      String(r.linked_subject ?? ""),
+      Number(r.deadline_millis ?? 0),
+      now,
+      tzOffset
+    );
   }).slice(0, 100);
 
   const notifications: NotificationDTO[] = filtered.map((r) => ({

@@ -4,9 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   DAY_MS,
   getBillingDaysOverdue,
+  getBillingSubLabel,
   getCategoryGroup,
+  isDayBeforeAlertCandidate,
   shouldKeepActiveReminder,
   startOfDayWithOffset,
+  toYmdWithOffset,
   type CategoryGroup
 } from "@/lib/categories";
 import type { NotificationDTO, Priority, ReminderDTO, SessionUser, TaskCategory } from "@/lib/types";
@@ -248,10 +251,10 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     const acct = (overrideAccount ?? activeAccountEmail).trim();
     const tzOffset = new Date().getTimezoneOffset();
     const acctParam = acct ? `&account=${encodeURIComponent(acct)}` : "";
-    const nAcctParam = acct ? `?account=${encodeURIComponent(acct)}` : "";
+    const nAcctParam = acct ? `&account=${encodeURIComponent(acct)}` : "";
     const [rRes, nRes] = await Promise.all([
       fetch(`/api/reminders?tzOffset=${tzOffset}${acctParam}`, { cache: "no-store" }),
-      fetch(`/api/notifications${nAcctParam}`, { cache: "no-store" })
+      fetch(`/api/notifications?tzOffset=${tzOffset}${nAcctParam}`, { cache: "no-store" })
     ]);
     if (rRes.ok) {
       const data = (await rRes.json()) as { reminders: ReminderDTO[] };
@@ -292,15 +295,16 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     }
   }, []);
 
-  const checkAlerts = useCallback(async () => {
+  const checkAlerts = useCallback(async (overrideAccount?: string) => {
+    const acct = (overrideAccount ?? activeAccountEmail).trim();
     const res = await fetch("/api/alerts/check", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tzOffset: new Date().getTimezoneOffset() })
+      body: JSON.stringify({ tzOffset: new Date().getTimezoneOffset(), account: acct || undefined })
     });
-    if (!res.ok) return;
-    const data = (await res.json()) as { triggered: NotificationDTO[] };
-    if (data.triggered.length > 0) {
+      if (!res.ok) return;
+      const data = (await res.json()) as { triggered: NotificationDTO[] };
+      if (data.triggered.length > 0) {
       setToasts((prev) => {
         const seen = new Set(prev.map((x) => x.id));
         const fresh = data.triggered.filter((x) => !seen.has(x.id));
@@ -341,7 +345,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         }
       }
     }
-  }, []);
+  }, [activeAccountEmail]);
 
   const openMailViewer = useCallback(
     async (sourceType: string, sourceId: string, externalId: string, fallbackTitle: string, reminderId?: number) => {
@@ -1403,8 +1407,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               <div className="cards-grid">
                 {notifications.length === 0 ? (
                   <div className="empty">
-                    <h3>No alerts yet</h3>
-                    <p>Scheduled 6:30 AM morning reminders and completion checks appear here when due.</p>
+                    <h3>No alerts right now</h3>
+                    <p>Current-date due mail plus day-before payment, e-bill, delivery, and bus booking alerts appear here automatically.</p>
                     <div className="empty-actions">
                       <button className="btn btn-primary" onClick={() => void syncGmail()} disabled={syncing}>
                         {syncing ? "Syncing…" : "Sync Gmail"}
@@ -1416,15 +1420,35 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   notifications.map((n) => {
                     const linked = n.reminderId ? reminderById.get(n.reminderId) : undefined;
                     const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
+                    const dueYmd = toYmdWithOffset(n.deadlineMillis, tzOffset);
+                    const tomorrowYmd = toYmdWithOffset(weekStart + DAY_MS, tzOffset);
+                    const sub = isDayBeforeAlertCandidate(
+                      linked?.taskCategory ?? "IMPORTANT_WORK",
+                      n.title,
+                      linked?.subject ?? "",
+                      linked?.sourceSentence ?? ""
+                    )
+                      ? getBillingSubLabel(n.title, linked?.subject ?? "", linked?.sourceSentence ?? "")
+                      : null;
+                    const alertBadge =
+                      n.kind === "FOLLOWUP"
+                        ? "Completion Check"
+                        : dueYmd === tomorrowYmd && sub
+                          ? `Tomorrow · ${sub}`
+                          : n.deadlineMillis < weekStart && sub
+                            ? `${sub} Overdue`
+                            : sub
+                              ? `Due Today · ${sub}`
+                              : "Due Today";
                     return (
                       <div
                         key={n.id}
-                        className={`rem-card prio-${n.kind === "FOLLOWUP" ? "HIGH" : "LOW"} ${n.isRead ? "" : "unread"}`}
+                        className={`rem-card prio-${n.kind === "FOLLOWUP" || n.deadlineMillis < weekStart ? "HIGH" : dueYmd === tomorrowYmd ? "MEDIUM" : "LOW"} ${n.isRead ? "" : "unread"}`}
                         onClick={() => { if (n.reminderId) setPendingFocusId(n.reminderId); }}
                         style={{ cursor: n.reminderId ? "pointer" : "default" }}
                       >
                         <div className="tags">
-                          <span className="tag cat">{n.kind === "FOLLOWUP" ? "Completion Check" : n.kind === "MORNING" ? "Morning 6:30 AM" : "Due Alert"}</span>
+                          <span className={`tag ${n.deadlineMillis < weekStart ? "HIGH" : dueYmd === tomorrowYmd ? "MEDIUM" : "cat"}`}>{alertBadge}</span>
                           <span className="tag src">{n.sender || n.sourceType}</span>
                         </div>
                         <div className="rem-title">{n.title}</div>

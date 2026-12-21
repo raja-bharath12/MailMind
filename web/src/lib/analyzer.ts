@@ -2,15 +2,20 @@ import type { Priority, TaskCategory } from "./types";
 
 const STRONG_KEYWORDS = [
   "urgent", "deadline", "last date", "due date", "due by", "submit", "submission",
-  "interview", "exam", "viva", "assessment", "quiz", "payment", "invoice", "emi",
+  "interview", "exam", "viva", "assessment", "quiz", "payment", "pay now", "invoice", "emi",
   "renewal", "expires", "expiring", "overdue", "hall ticket", "fee reminder",
-  "bill due", "action required", "valid till", "valid until", "shortlisted",
+  "bill due", "ebill", "e-bill", "electricity bill", "water bill", "gas bill", "broadband",
+  "out for delivery", "arriving today", "arriving tomorrow", "expected delivery",
+  "bus booking", "bus ticket", "boarding point", "e-ticket", "eticket", "pnr",
+  "action required", "valid till", "valid until", "shortlisted",
   "coding test", "online test", "round 1", "round 2"
 ];
 
 const WEAK_KEYWORDS = [
   "due", "meeting", "register", "registration", "appointment", "reminder",
-  "schedule", "confirm", "delivery", "assignment", "notice", "apply",
+  "schedule", "confirm", "delivery", "delivered", "shipment", "shipped", "parcel",
+  "courier", "bus", "redbus", "abhibus", "boarding", "departure", "journey", "bill",
+  "recharge", "statement", "receipt", "assignment", "notice", "apply",
   "application", "slot", "hackathon", "workshop", "webinar", "session",
   "event", "task", "test", "fee", "before", "expires on", "closing soon"
 ];
@@ -31,7 +36,7 @@ const MONTH_NAMES = "(?:jan|january|feb|february|mar|march|apr|april|may|jun|jun
 
 export function classifyTaskCategory(title: string, body: string): TaskCategory {
   const text = `${title} ${body}`.toLowerCase();
-  if (/\b(fee|fees|payment|pay now|invoice|emi|bill|billing|renewal|renew|tuition|overdue|expires|subscription|ends soon|ending soon|receipt|statement|premium|recharge|rent|electricity|auto-debit|membership|insurance)\b/.test(text)) return "PAYMENT";
+  if (/\b(fee|fees|payment|pay now|invoice|emi|bill|ebill|e-bill|electricity|water bill|gas bill|broadband|wifi|billing|renewal|renew|tuition|overdue|expires|subscription|ends soon|ending soon|receipt|statement|premium|recharge|rent|auto-debit|membership|insurance|delivery|out for delivery|delivered|shipment|shipped|dispatch|courier|parcel|package|arriving today|arriving tomorrow|expected delivery|bus|bus booking|bus ticket|redbus|abhibus|ksrtc|tnstc|apsrtc|boarding|departure|pnr|e-ticket|eticket|journey)\b/.test(text)) return "PAYMENT";
   if (/\b(interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted|hiring|intern|internship)\b/.test(text)) return "INTERVIEW";
   if (/\b(assessment|quiz|exam|assignment|hall ticket|hackathon|coding test|online test|midterm|final exam)\b/.test(text)) return "ASSESSMENT";
   if (/\b(meeting|appointment|demo|webinar|standup|workshop)\b/.test(text)) return "MEETING";
