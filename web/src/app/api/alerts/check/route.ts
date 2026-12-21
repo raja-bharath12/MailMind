@@ -8,6 +8,7 @@ import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 import type { AlertKind, NotificationDTO, Priority, SourceType, TaskCategory } from "@/lib/types";
 
 const FOLLOWUP_DELAY_MS = 15 * 60 * 1000;
+const MAX_ALERT_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function POST(request: NextRequest) {
   if (!verifySameOriginCsrf(request)) {
@@ -47,6 +48,11 @@ export async function POST(request: NextRequest) {
     const notifiedFollowupAt = Number(r.notified_followup_at);
 
     const morningAt = computeMorning630Millis(deadlineMillis);
+    const effectiveDue = Math.max(deadlineMillis, customAt);
+    // Avoid flooding notifications with old historical emails when scanning the entire mailbox.
+    if (effectiveDue < now - MAX_ALERT_LOOKBACK_MS) {
+      continue;
+    }
     const mainTrigger =
       customAt > 0
         ? customAt

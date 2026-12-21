@@ -4,7 +4,34 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { NotificationDTO, Priority, ReminderDTO, SessionUser, TaskCategory } from "@/lib/types";
 
 type ReminderBucket = "today" | "week" | "later" | "overdue" | "done";
-type TabKey = ReminderBucket | "notifications";
+type TabKey = ReminderBucket | "notifications" | "mail";
+
+interface MailMessageItem {
+  externalId: string;
+  accountEmail: string;
+  sender: string;
+  subject: string;
+  snippet: string;
+  receivedAtMillis: number;
+  labels: string[];
+  reminderId: number | null;
+}
+
+interface MailAccountOption {
+  id: number;
+  email: string;
+  displayName: string;
+}
+
+const DISPLAY_LABELS = new Set([
+  "INBOX", "IMPORTANT", "STARRED", "SENT", "UNREAD",
+  "CATEGORY_PERSONAL", "CATEGORY_UPDATES", "CATEGORY_PROMOTIONS",
+  "CATEGORY_SOCIAL", "CATEGORY_FORUMS", "TRASH", "SPAM"
+]);
+
+function formatGmailLabel(label: string): string {
+  return label.replace("CATEGORY_", "").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 interface AccountInfo {
   id: number;
@@ -102,6 +129,20 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [addOpen, setAddOpen] = useState(false);
   const [dark, setDark] = useState(false);
   const autoSyncedRef = useRef(false);
+  const stopSyncRef = useRef(false);
+
+  // Live All Mail state (never persists full email bodies in DB)
+  const [mailItems, setMailItems] = useState<MailMessageItem[]>([]);
+  const [mailAccounts, setMailAccounts] = useState<MailAccountOption[]>([]);
+  const [mailAccountId, setMailAccountId] = useState<number>(0);
+  const [mailQuery, setMailQuery] = useState("");
+  const [mailIncludeAll, setMailIncludeAll] = useState(false);
+  const [mailNextToken, setMailNextToken] = useState<string | null>(null);
+  const [mailEstimate, setMailEstimate] = useState(0);
+  const [mailLoading, setMailLoading] = useState(false);
+  const [mailError, setMailError] = useState<string | null>(null);
+  const [mailLoadedOnce, setMailLoadedOnce] = useState(false);
+  const [syncResume, setSyncResume] = useState<{ accountIndex: number; pageToken: string | null } | null>(null);
 
   // Add reminder form state
   const [title, setTitle] = useState("");
@@ -184,50 +225,139 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     }
   }, []);
 
-  const syncGmail = useCallback(async () => {
+  const loadMail = useCallback(
+    async (opts: { reset?: boolean; pageToken?: string | null; q?: string; includeAll?: boolean; accountId?: number } = {}) => {
+      const reset = opts.reset ?? false;
+      const q = opts.q !== undefined ? opts.q : mailQuery;
+      const includeAll = opts.includeAll !== undefined ? opts.includeAll : mailIncludeAll;
+      const acctId = opts.accountId !== undefined ? opts.accountId : mailAccountId;
+      const params = new URLSearchParams();
+      if (q.trim()) params.set("q", q.trim());
+      if (includeAll) params.set("includeAll", "1");
+      if (acctId > 0) params.set("accountId", String(acctId));
+      if (!reset && opts.pageToken) params.set("pageToken", opts.pageToken);
+
+      setMailLoading(true);
+      setMailError(null);
+      try {
+        const res = await fetch(`/api/mail?${params.toString()}`, { cache: "no-store" });
+        const d = (await res.json()) as {
+          ok?: boolean;
+          errorCode?: string | null;
+          messages?: MailMessageItem[];
+          accounts?: MailAccountOption[];
+          selectedAccountId?: number;
+          nextPageToken?: string | null;
+          resultSizeEstimate?: number;
+        };
+        if (d.accounts) setMailAccounts(d.accounts);
+        if (d.selectedAccountId && mailAccountId === 0) setMailAccountId(d.selectedAccountId);
+        if (res.ok && d.ok !== false) {
+          const incoming = d.messages ?? [];
+          setMailItems((prev) => {
+            if (reset) return incoming;
+            const seen = new Set(prev.map((m) => `${m.accountEmail}:${m.externalId}`));
+            return [...prev, ...incoming.filter((m) => !seen.has(`${m.accountEmail}:${m.externalId}`))];
+          });
+          setMailNextToken(d.nextPageToken ?? null);
+          setMailEstimate(d.resultSizeEstimate ?? incoming.length);
+          setMailLoadedOnce(true);
+        } else {
+          const code = d.errorCode ?? "sync_failed";
+          setMailError(SYNC_ERROR_COPY[code] ?? SYNC_ERROR_COPY.sync_failed);
+        }
+      } catch {
+        setMailError(SYNC_ERROR_COPY.sync_failed);
+      } finally {
+        setMailLoading(false);
+      }
+    },
+    [mailQuery, mailIncludeAll, mailAccountId]
+  );
+
+  const syncGmail = useCallback(async (resume?: { accountIndex: number; pageToken: string | null }) => {
+    stopSyncRef.current = false;
     setSyncing(true);
     setSyncError(null);
     setSyncErrorCode(null);
-    setStatusMsg("Checking your recent emails for deadlines…");
+    setSyncResume(null);
+    let totalScanned = 0;
+    let totalMatched = 0;
+    let totalAdded = 0;
+    let accountIndex = resume?.accountIndex ?? 0;
+    let pageToken: string | null = resume?.pageToken ?? null;
+    let hasMore = true;
+    let batches = 0;
+    const MAX_BATCHES = 40;
+
+    setStatusMsg("Scanning all emails in Gmail for deadlines…");
     try {
-      const res = await fetch("/api/sync", { method: "POST" });
-      const d = (await res.json()) as {
-        ok?: boolean;
-        scanned?: number;
-        matched?: number;
-        added?: number;
-        errorCode?: string | null;
-      };
-      if (res.ok && d.ok !== false) {
-        const scanned = d.scanned ?? 0;
-        const added = d.added ?? 0;
-        const matched = d.matched ?? added;
+      while (hasMore && batches < MAX_BATCHES && !stopSyncRef.current) {
+        batches++;
+        const res = await fetch("/api/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ accountIndex, pageToken, pageSize: 50 })
+        });
+        const d = (await res.json()) as {
+          ok?: boolean;
+          scanned?: number;
+          matched?: number;
+          added?: number;
+          hasMore?: boolean;
+          nextPageToken?: string | null;
+          nextAccountIndex?: number;
+          errorCode?: string | null;
+        };
+
+        if (!res.ok || d.ok === false) {
+          const code = d.errorCode ?? "sync_failed";
+          setSyncErrorCode(code);
+          setSyncError(SYNC_ERROR_COPY[code] ?? SYNC_ERROR_COPY.sync_failed);
+          if (
+            code === "missing_refresh_token" ||
+            code === "token_refresh_failed" ||
+            code === "token_expired" ||
+            code === "gmail_scope_missing"
+          ) {
+            setNeedsReconnect(true);
+          }
+          setStatusMsg("");
+          return;
+        }
+
+        totalScanned += d.scanned ?? 0;
+        totalMatched += d.matched ?? 0;
+        totalAdded += d.added ?? 0;
+        hasMore = Boolean(d.hasMore);
+        pageToken = d.nextPageToken ?? null;
+        accountIndex = d.nextAccountIndex ?? accountIndex + 1;
         setNeedsReconnect(false);
-        setSyncErrorCode(null);
         setLastSyncedAt(Date.now());
         setStatusMsg(
-          added > 0
-            ? `Scanned ${scanned} emails · added ${added} new deadline${added === 1 ? "" : "s"}`
-            : matched > 0
-              ? `Scanned ${scanned} emails · ${matched} deadline${matched === 1 ? "" : "s"} already synced`
-              : `Scanned ${scanned} recent emails · no upcoming deadlines found`
+          hasMore
+            ? `Scanning Gmail… ${totalScanned} emails checked · ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"} found`
+            : totalAdded > 0
+              ? `Scanned ${totalScanned} emails across Gmail · added ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"}`
+              : totalMatched > 0
+                ? `Scanned ${totalScanned} emails across Gmail · ${totalMatched} deadline${totalMatched === 1 ? "" : "s"} up to date`
+                : `Scanned ${totalScanned} emails across Gmail · no deadline dates found`
         );
-        await loadAll();
-        await checkAlerts();
-      } else {
-        const code = d.errorCode ?? "sync_failed";
-        setSyncErrorCode(code);
-        setSyncError(SYNC_ERROR_COPY[code] ?? SYNC_ERROR_COPY.sync_failed);
-        if (
-          code === "missing_refresh_token" ||
-          code === "token_refresh_failed" ||
-          code === "token_expired" ||
-          code === "gmail_scope_missing"
-        ) {
-          setNeedsReconnect(true);
+        if ((d.added ?? 0) > 0 || batches === 1) {
+          await loadAll();
         }
-        setStatusMsg("");
       }
+
+      if (hasMore) {
+        setSyncResume({ accountIndex, pageToken });
+        setStatusMsg(
+          `Paused after ${totalScanned} emails (${totalAdded} new). Click Continue sync to scan the rest of Gmail.`
+        );
+      } else {
+        setSyncResume(null);
+      }
+      await loadAll();
+      await checkAlerts();
     } catch {
       setSyncErrorCode("sync_failed");
       setSyncError(SYNC_ERROR_COPY.sync_failed);
@@ -316,6 +446,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }, [drawerOpen, chartRange, chartValue, loadWorkDone]);
 
   useEffect(() => {
+    if (tab === "mail" && !mailLoadedOnce && !mailLoading) {
+      void loadMail({ reset: true });
+    }
+  }, [tab, mailLoadedOnce, mailLoading, loadMail]);
+
+  useEffect(() => {
     if (dark) document.documentElement.setAttribute("data-theme", "dark");
     else document.documentElement.removeAttribute("data-theme");
   }, [dark]);
@@ -401,7 +537,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     later: "Later",
     overdue: "Overdue",
     notifications: "Notifications",
-    done: "Completed"
+    done: "Completed",
+    mail: "All Mail"
   };
 
   const visibleReminders = reminders.filter((r) => bucketOf(r, now) === tab);
@@ -431,6 +568,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             {tabTitle[k]} <span className="nav-badge">{counts[k]}</span>
           </button>
         ))}
+        <button className={`nav-btn ${tab === "mail" ? "active" : ""}`} onClick={() => setTab("mail")}>
+          All Mail
+        </button>
 
         <div className="nav-label">Alerts &amp; Progress</div>
         <button className={`nav-btn ${tab === "notifications" ? "active" : ""}`} onClick={() => setTab("notifications")}>
@@ -496,13 +636,149 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           {!syncError && (syncing || statusMsg) && (
             <div className="sync-banner">
               <span>{statusMsg}</span>
-              {!syncing && (
-                <button className="btn" onClick={() => void syncGmail()}>Sync again</button>
-              )}
+              <div className="sync-banner-actions">
+                {syncing && (
+                  <button className="btn" onClick={() => { stopSyncRef.current = true; }}>Stop</button>
+                )}
+                {!syncing && syncResume && (
+                  <button className="btn btn-primary" onClick={() => void syncGmail(syncResume)}>Continue sync</button>
+                )}
+                {!syncing && (
+                  <button className="btn" onClick={() => void syncGmail()}>Sync all again</button>
+                )}
+              </div>
             </div>
           )}
 
-          {tab === "notifications" ? (
+          {tab === "mail" ? (
+            <>
+              <form
+                className="mail-toolbar"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void loadMail({ reset: true, q: mailQuery, includeAll: mailIncludeAll, accountId: mailAccountId });
+                }}
+              >
+                <input
+                  type="search"
+                  placeholder="Search Gmail (subject, sender, keyword)…"
+                  value={mailQuery}
+                  onChange={(e) => setMailQuery(e.target.value)}
+                />
+                {mailAccounts.length > 1 && (
+                  <select
+                    value={mailAccountId}
+                    onChange={(e) => {
+                      const nextId = Number(e.target.value);
+                      setMailAccountId(nextId);
+                      void loadMail({ reset: true, accountId: nextId });
+                    }}
+                  >
+                    {mailAccounts.map((a) => (
+                      <option key={a.id} value={a.id}>{a.email}</option>
+                    ))}
+                  </select>
+                )}
+                <label className="mail-toggle">
+                  <input
+                    type="checkbox"
+                    checked={mailIncludeAll}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setMailIncludeAll(next);
+                      void loadMail({ reset: true, includeAll: next });
+                    }}
+                  />
+                  Include Trash &amp; Spam
+                </label>
+                <button type="submit" className="btn btn-primary" disabled={mailLoading}>
+                  {mailLoading ? "Loading…" : "Search"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={mailLoading}
+                  onClick={() => void loadMail({ reset: true })}
+                >
+                  Refresh
+                </button>
+              </form>
+
+              {mailError && (
+                <div className="sync-banner error" role="alert">
+                  <span>{mailError}</span>
+                  <div className="sync-banner-actions">
+                    <a className="btn btn-primary" href="/api/auth/google">Reconnect</a>
+                    <button className="btn" onClick={() => void loadMail({ reset: true })}>Retry</button>
+                  </div>
+                </div>
+              )}
+
+              {mailItems.length > 0 && (
+                <div className="mail-count">
+                  Showing {mailItems.length} of ~{Math.max(mailEstimate, mailItems.length)} email{mailItems.length === 1 ? "" : "s"} in Gmail
+                </div>
+              )}
+
+              <div className="mail-list">
+                {mailLoading && mailItems.length === 0 ? (
+                  <div className="empty"><h3>Loading Gmail…</h3><p>Fetching your emails directly from Gmail.</p></div>
+                ) : mailItems.length === 0 ? (
+                  <div className="empty">
+                    <h3>No emails found</h3>
+                    <p>Try clearing your search filter or enabling &ldquo;Include Trash &amp; Spam&rdquo;.</p>
+                  </div>
+                ) : (
+                  mailItems.map((m) => {
+                    const mailUrl = getGmailUrl("EMAIL", m.accountEmail, m.externalId);
+                    const badges = m.labels.filter((l) => DISPLAY_LABELS.has(l)).slice(0, 4);
+                    return (
+                      <div key={`${m.accountEmail}:${m.externalId}`} className="mail-row">
+                        <div className="mail-row-head">
+                          <div className="mail-row-subject">{m.subject}</div>
+                          <div className="mail-row-date">{fmtDT(m.receivedAtMillis)}</div>
+                        </div>
+                        <div className="rem-meta"><span>From: {m.sender || m.accountEmail}</span></div>
+                        {m.snippet && <div className="mail-row-snippet">{m.snippet}</div>}
+                        <div className="mail-row-foot">
+                          {badges.map((lbl) => (
+                            <span key={lbl} className="tag src">{formatGmailLabel(lbl)}</span>
+                          ))}
+                          {m.reminderId && (
+                            <button
+                              type="button"
+                              className="btn btn-wa btn-sm"
+                              onClick={() => setPendingFocusId(m.reminderId!)}
+                            >
+                              View Reminder
+                            </button>
+                          )}
+                          {mailUrl && (
+                            <a className="btn btn-sm push" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                              Go to Mail
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {mailNextToken && (
+                <div className="load-more-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={mailLoading}
+                    onClick={() => void loadMail({ reset: false, pageToken: mailNextToken })}
+                  >
+                    {mailLoading ? "Loading…" : "Load more emails"}
+                  </button>
+                </div>
+              )}
+            </>
+          ) : tab === "notifications" ? (
             <>
               {notifications.length > 0 && (
                 <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
@@ -648,6 +924,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             <div className="sheet-grid">
               <button className="btn btn-primary" onClick={() => { setMoreOpen(false); setAddOpen(true); }}>+ Set Reminder</button>
               <button className="btn" onClick={() => { setMoreOpen(false); void syncGmail(); }} disabled={syncing}>{syncing ? "Syncing…" : "Sync Gmail"}</button>
+              <button className="btn" onClick={() => { setTab("mail"); setMoreOpen(false); }}>All Mail</button>
               <button className="btn" onClick={() => { setTab("later"); setMoreOpen(false); }}>Later ({counts.later})</button>
               <button className="btn" onClick={() => { setTab("overdue"); setMoreOpen(false); }}>Overdue ({counts.overdue})</button>
               <button className="btn" onClick={() => { setTab("done"); setMoreOpen(false); }}>Completed ({counts.done})</button>

@@ -13,9 +13,10 @@ public final class Constants {
     public static final String GMAIL_BASE_URL = "https://gmail.googleapis.com/";
     public static final String GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
 
-    public static final int GMAIL_LATEST_COUNT = 25;
+    public static final int GMAIL_PAGE_SIZE = 100;
+    public static final int GMAIL_LATEST_COUNT = 500;
     public static final String GMAIL_LATEST_QUERY = "-in:trash -in:spam";
-    public static final String GMAIL_INITIAL_SYNC_QUERY = "newer_than:30d -category:promotions -category:social";
+    public static final String GMAIL_INITIAL_SYNC_QUERY = "-in:trash -in:spam";
 
     public static final String PREFS_SESSION = "mailmind_session";
     public static final String KEY_SIGNED_IN = "signed_in";

@@ -14,7 +14,8 @@ public interface GmailApiService {
     Call<GmailModels.MessageListResponse> listMessages(
             @Header("Authorization") String authorization,
             @Query("q") String query,
-            @Query("maxResults") int maxResults
+            @Query("maxResults") int maxResults,
+            @Query("pageToken") String pageToken
     );
 
     @GET("gmail/v1/users/me/messages/{id}")

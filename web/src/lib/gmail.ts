@@ -19,7 +19,26 @@ interface GmailMessage {
   payload?: GmailPayload;
 }
 
-const GMAIL_INITIAL_QUERY = "newer_than:30d -in:trash -in:spam -category:promotions -category:social";
+// Scan all non-trash, non-spam mail (Primary, Updates, Promotions, Social, Forums, Archived, Sent).
+export const GMAIL_ALL_MAIL_QUERY = "-in:trash -in:spam";
+const SAFE_PAGE_TOKEN = /^[a-zA-Z0-9_-]{1,256}$/;
+
+export interface FetchedGmailMessage {
+  externalId: string;
+  messageId: string;
+  sender: string;
+  subject: string;
+  body: string;
+  snippet: string;
+  receivedAtMillis: number;
+  labels: string[];
+}
+
+export interface GmailPageResult {
+  messages: FetchedGmailMessage[];
+  nextPageToken: string | null;
+  resultSizeEstimate: number;
+}
 
 export async function refreshGoogleAccessToken(refreshToken: string): Promise<string> {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
@@ -141,49 +160,95 @@ function findPart(payload: GmailPayload | undefined, targetMime: string): string
   return "";
 }
 
-export async function fetchRecentGmailMessages(accessToken: string, maxResults = 35) {
-  const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(
-    GMAIL_INITIAL_QUERY
-  )}&maxResults=${maxResults}`;
-  const list = await gmailFetchWithBackoff<{ messages?: Array<{ id: string }> }>(listUrl, accessToken);
-  const refs = (list.messages ?? []).filter((r) => Boolean(r.id));
-  const results: Array<{
-    externalId: string;
-    sender: string;
-    subject: string;
-    body: string;
-    receivedAtMillis: number;
-    labels: string[];
-  }> = [];
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, "\"")
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ");
+}
 
-  const BATCH_SIZE = 5;
+export async function fetchGmailPage(
+  accessToken: string,
+  options: {
+    query?: string;
+    pageToken?: string | null;
+    maxResults?: number;
+    format?: "full" | "metadata";
+    includeSpamTrash?: boolean;
+  } = {}
+): Promise<GmailPageResult> {
+  const maxResults = Math.min(100, Math.max(1, Math.trunc(options.maxResults ?? 50)));
+  const format = options.format === "metadata" ? "metadata" : "full";
+  const query = (options.query ?? GMAIL_ALL_MAIL_QUERY).trim();
+  const pageToken = options.pageToken?.trim() ?? "";
+
+  const params = new URLSearchParams({ maxResults: String(maxResults) });
+  if (query) {
+    params.set("q", query);
+  }
+  if (options.includeSpamTrash) {
+    params.set("includeSpamTrash", "true");
+  }
+  if (pageToken && SAFE_PAGE_TOKEN.test(pageToken)) {
+    params.set("pageToken", pageToken);
+  }
+
+  const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?${params.toString()}`;
+  const list = await gmailFetchWithBackoff<{
+    messages?: Array<{ id: string; threadId?: string }>;
+    nextPageToken?: string;
+    resultSizeEstimate?: number;
+  }>(listUrl, accessToken);
+
+  const refs = (list.messages ?? []).filter((r) => Boolean(r.id));
+  const messages: FetchedGmailMessage[] = [];
+  const BATCH_SIZE = format === "metadata" ? 10 : 8;
+
   for (let i = 0; i < refs.length; i += BATCH_SIZE) {
     const slice = refs.slice(i, i + BATCH_SIZE);
     const batch = await Promise.all(
       slice.map(async (ref) => {
-        const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?format=full`;
+        const msgParams =
+          format === "metadata"
+            ? "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date"
+            : "format=full";
+        const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?${msgParams}`;
         const msg = await gmailFetchWithBackoff<GmailMessage>(msgUrl, accessToken);
         const headers = msg.payload?.headers ?? [];
         const headerVal = (name: string) =>
           headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value?.trim() ?? "";
 
-        const plain = findPart(msg.payload, "text/plain");
-        const html = plain ? "" : findPart(msg.payload, "text/html");
-        const body = plain || (html ? stripHtml(html) : (msg.snippet ?? ""));
+        const snippet = decodeHtmlEntities(msg.snippet ?? "").trim();
+        let body = snippet;
+        if (format === "full") {
+          const plain = findPart(msg.payload, "text/plain");
+          const html = plain ? "" : findPart(msg.payload, "text/html");
+          body = plain || (html ? stripHtml(html) : snippet);
+        }
+
         const internalDate = Number(msg.internalDate ?? "0");
-        // Use threadId so Gmail web deep links (#all/<threadId>) open the exact conversation reliably.
         const externalId = (msg.threadId || msg.id).trim();
         return {
           externalId,
+          messageId: msg.id,
           sender: headerVal("From"),
           subject: headerVal("Subject"),
           body,
+          snippet,
           receivedAtMillis: internalDate > 0 ? internalDate : Date.now(),
           labels: msg.labelIds ?? []
         };
       })
     );
-    results.push(...batch);
+    messages.push(...batch);
   }
-  return results;
+
+  return {
+    messages,
+    nextPageToken: list.nextPageToken && SAFE_PAGE_TOKEN.test(list.nextPageToken) ? list.nextPageToken : null,
+    resultSizeEstimate: Number(list.resultSizeEstimate ?? messages.length)
+  };
 }

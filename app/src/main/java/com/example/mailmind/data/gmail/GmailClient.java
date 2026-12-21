@@ -10,6 +10,7 @@ import com.example.mailmind.source.SourceFetchException.ErrorKind;
 import com.example.mailmind.util.Constants;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -66,13 +67,27 @@ public class GmailClient {
             int maxResults
     ) {
         String bearer = "Bearer " + accessToken;
-        GmailModels.MessageListResponse body = executeWithBackoff(
-                () -> apiService.listMessages(bearer, query, maxResults)
-        );
-        if (body == null || body.messages == null) {
-            return Collections.emptyList();
+        int limit = Math.max(1, maxResults);
+        List<GmailModels.MessageRef> collected = new ArrayList<>();
+        String pageToken = null;
+
+        while (collected.size() < limit) {
+            int remaining = limit - collected.size();
+            int pageSize = Math.min(Constants.GMAIL_PAGE_SIZE, remaining);
+            final String token = pageToken;
+            GmailModels.MessageListResponse body = executeWithBackoff(
+                    () -> apiService.listMessages(bearer, query, pageSize, token)
+            );
+            if (body == null || body.messages == null || body.messages.isEmpty()) {
+                break;
+            }
+            collected.addAll(body.messages);
+            if (body.nextPageToken == null || body.nextPageToken.trim().isEmpty()) {
+                break;
+            }
+            pageToken = body.nextPageToken.trim();
         }
-        return body.messages;
+        return collected;
     }
 
     @NonNull

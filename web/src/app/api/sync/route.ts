@@ -4,9 +4,11 @@ import { analyzeEmailMessage } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
 import { buildTokenAad, decryptToken, encryptToken } from "@/lib/crypto";
 import { getSql } from "@/lib/db";
-import { fetchRecentGmailMessages, refreshGoogleAccessToken } from "@/lib/gmail";
+import { fetchGmailPage, GMAIL_ALL_MAIL_QUERY, refreshGoogleAccessToken } from "@/lib/gmail";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
+
+const SAFE_PAGE_TOKEN = /^[a-zA-Z0-9_-]{1,256}$/;
 
 function classifyError(error: unknown): string {
   const msg = error instanceof Error ? error.message : "";
@@ -30,12 +32,29 @@ export async function POST(request: NextRequest) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const rl = checkRateLimit("sync", user.id, 6, 60_000);
+  // Allow paginated full-inbox sync loops (50 emails per call).
+  const rl = checkRateLimit("sync", user.id, 45, 60_000);
   if (!rl.allowed) {
     const res = jsonNoStore({ error: "Rate limit exceeded", errorCode: "rate_limited" }, { status: 429 });
     res.headers.set("Retry-After", String(rl.retryAfterSeconds));
     return res;
   }
+
+  let body: { pageToken?: string; accountIndex?: number; pageSize?: number } = {};
+  try {
+    const text = await request.text();
+    if (text.trim()) {
+      body = JSON.parse(text) as typeof body;
+    }
+  } catch {
+    return jsonNoStore({ error: "Invalid JSON payload", errorCode: "sync_failed" }, { status: 400 });
+  }
+
+  const requestedPageToken =
+    typeof body.pageToken === "string" && SAFE_PAGE_TOKEN.test(body.pageToken.trim())
+      ? body.pageToken.trim()
+      : null;
+  const pageSize = Math.min(60, Math.max(10, Math.trunc(Number(body.pageSize ?? 50) || 50)));
 
   try {
     const sql = getSql();
@@ -43,36 +62,59 @@ export async function POST(request: NextRequest) {
       SELECT id, email, refresh_token_encrypted
       FROM google_accounts
       WHERE user_id = ${user.id} AND enabled = TRUE
+      ORDER BY id ASC
     `) as Array<{ id: number; email: string; refresh_token_encrypted: string | null }>;
 
     if (accounts.length === 0) {
       return jsonNoStore({
         ok: false,
         scanned: 0,
+        matched: 0,
         added: 0,
+        hasMore: false,
+        nextPageToken: null,
+        nextAccountIndex: 0,
+        estimatedTotal: 0,
         errorCode: "no_connected_account",
         failedAccounts: []
       });
     }
 
+    const startIdx = Math.max(0, Math.trunc(Number(body.accountIndex ?? 0) || 0));
+    if (startIdx >= accounts.length) {
+      return jsonNoStore({
+        ok: true,
+        scanned: 0,
+        matched: 0,
+        added: 0,
+        hasMore: false,
+        nextPageToken: null,
+        nextAccountIndex: accounts.length,
+        estimatedTotal: 0,
+        failedAccounts: [],
+        errorCode: null
+      });
+    }
+
+    const account = accounts[startIdx];
+    const failedAccounts: string[] = [];
+    const errorCodes: string[] = [];
     let scanned = 0;
     let added = 0;
     let matched = 0;
-    const failedAccounts: string[] = [];
-    const errorCodes: string[] = [];
+    let estimatedTotal = 0;
+    let nextPageToken: string | null = null;
+    let nextAccountIndex = startIdx + 1;
 
-    for (const account of accounts) {
-      if (!account.refresh_token_encrypted) {
-        await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
-        failedAccounts.push(account.email);
-        errorCodes.push("missing_refresh_token");
-        continue;
-      }
+    if (!account.refresh_token_encrypted) {
+      await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
+      failedAccounts.push(account.email);
+      errorCodes.push("missing_refresh_token");
+    } else {
       try {
         const aad = buildTokenAad(user.id, account.email);
         const { plaintext: refreshToken, needsReencrypt } = decryptToken(account.refresh_token_encrypted, aad);
 
-        // Transparently upgrade any pre-v2 encrypted token to v2 (HKDF-SHA256 + AES-256-GCM + AAD).
         if (needsReencrypt) {
           const upgraded = encryptToken(refreshToken, aad);
           await sql`
@@ -83,11 +125,22 @@ export async function POST(request: NextRequest) {
         }
 
         const accessToken = await refreshGoogleAccessToken(refreshToken);
-        const messages = await fetchRecentGmailMessages(accessToken, 35);
-        scanned += messages.length;
+        const page = await fetchGmailPage(accessToken, {
+          query: GMAIL_ALL_MAIL_QUERY,
+          pageToken: requestedPageToken,
+          maxResults: pageSize,
+          format: "full"
+        });
+
+        scanned = page.messages.length;
+        estimatedTotal = page.resultSizeEstimate;
+        nextPageToken = page.nextPageToken;
+        if (nextPageToken) {
+          nextAccountIndex = startIdx;
+        }
         const now = Date.now();
 
-        for (const msg of messages) {
+        for (const msg of page.messages) {
           const analyzed = analyzeEmailMessage(msg);
           if (!analyzed) continue;
           matched++;
@@ -103,7 +156,7 @@ export async function POST(request: NextRequest) {
           `) as Array<{ id: number; source_deleted: boolean }>;
 
           if (existing.length === 0) {
-            await sql`
+            const inserted = (await sql`
               INSERT INTO reminders (
                 user_id, source_type, source_id, external_id, title, task_category,
                 sender, subject, source_sentence, deadline_millis, custom_remind_at_millis,
@@ -116,8 +169,11 @@ export async function POST(request: NextRequest) {
                 ${analyzed.isUnsure}, ${analyzed.sourceDeleted}, ${now}
               )
               ON CONFLICT (user_id, source_type, source_id, external_id) DO NOTHING
-            `;
-            added++;
+              RETURNING id
+            `) as Array<{ id: number }>;
+            if (inserted.length > 0) {
+              added++;
+            }
           } else if (existing[0].source_deleted !== analyzed.sourceDeleted) {
             await sql`
               UPDATE reminders
@@ -127,6 +183,7 @@ export async function POST(request: NextRequest) {
           }
         }
 
+        // Update last_sync_millis as soon as we scan any page (and refresh once finished).
         await sql`
           UPDATE google_accounts
           SET last_sync_millis = ${now}, needs_reconnect = FALSE
@@ -137,16 +194,23 @@ export async function POST(request: NextRequest) {
         await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
         failedAccounts.push(account.email);
         errorCodes.push(code);
+        nextPageToken = null;
       }
     }
 
-    const ok = failedAccounts.length < accounts.length;
+    const hasMore = Boolean(nextPageToken) || nextAccountIndex < accounts.length;
+    const ok = failedAccounts.length === 0 || hasMore;
     metric("mailmind.sync.runs", 1, { outcome: failedAccounts.length ? "partial" : "success" });
     return jsonNoStore({
       ok,
+      accountEmail: account.email,
       scanned,
       matched,
       added,
+      estimatedTotal,
+      nextPageToken,
+      nextAccountIndex,
+      hasMore,
       failedAccounts,
       errorCode: errorCodes[0] ?? null
     });
