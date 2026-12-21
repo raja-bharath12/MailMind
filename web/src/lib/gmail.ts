@@ -91,7 +91,10 @@ async function classifyGmail403(res: Response): Promise<string> {
     if (reasons.has("insufficientPermissions") || reasons.has("ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
       return "GMAIL_HTTP_403_SCOPE_MISSING";
     }
-    if (reasons.has("rateLimitExceeded") || reasons.has("userRateLimitExceeded") || reasons.has("dailyLimitExceeded")) {
+    if (reasons.has("dailyLimitExceeded")) {
+      return "GMAIL_HTTP_403_DAILY_QUOTA";
+    }
+    if (reasons.has("rateLimitExceeded") || reasons.has("userRateLimitExceeded")) {
       return "GMAIL_HTTP_429";
     }
   } catch {
@@ -138,18 +141,37 @@ function decodeBase64Url(data: string): string {
   return Buffer.from(normalized, "base64").toString("utf8");
 }
 
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&#(\d+);/g, (_, dec: string) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&apos;|&#39;/gi, "'")
+    .replace(/&(zwnj|zwj|lrm|rlm|shy|ensp|emsp|thinsp);/gi, " ")
+    // Strip invisible email preheader padding chars (BOM, CGJ, zero-width, figure spaces, soft hyphens).
+    .replace(/[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202F\u2060-\u206F\uFEFF]+/g, " ")
+    .replace(/[\u00A0\u2000-\u200A\u205F\u3000]/g, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
 function stripHtml(html: string): string {
-  return html
+  const withoutTags = html
     .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
     .replace(/<\/?(br|p|div|li|tr|h[1-6])[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, "\"")
-    .replace(/&#39;/g, "'")
-    .replace(/[ \t]+/g, " ")
+    .replace(/<[^>]+>/g, " ");
+  return decodeHtmlEntities(withoutTags)
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
@@ -168,14 +190,8 @@ function findPart(payload: GmailPayload | undefined, targetMime: string): string
   return "";
 }
 
-function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, "\"")
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ");
+function normalizeWhitespace(input: string): string {
+  return input.replace(/[ \t]+/g, " ").trim();
 }
 
 export async function fetchGmailPage(
@@ -233,12 +249,12 @@ export async function fetchGmailPage(
         const headerVal = (name: string) =>
           headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value?.trim() ?? "";
 
-        const snippet = decodeHtmlEntities(msg.snippet ?? "").trim();
+        const snippet = normalizeWhitespace(decodeHtmlEntities(msg.snippet ?? ""));
         let body = snippet;
         if (format === "full") {
           const plain = findPart(msg.payload, "text/plain");
           const html = plain ? "" : findPart(msg.payload, "text/html");
-          body = plain || (html ? stripHtml(html) : snippet);
+          body = plain ? decodeHtmlEntities(plain) : (html ? stripHtml(html) : snippet);
         }
 
         const internalDate = Number(msg.internalDate ?? "0");

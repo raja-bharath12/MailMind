@@ -14,6 +14,7 @@ function classifyError(error: unknown): string {
   const msg = error instanceof Error ? error.message : "";
   if (msg.includes("GMAIL_HTTP_403_API_DISABLED")) return "gmail_api_disabled";
   if (msg.includes("GMAIL_HTTP_403_SCOPE_MISSING")) return "gmail_scope_missing";
+  if (msg.includes("GMAIL_HTTP_403_DAILY_QUOTA")) return "gmail_daily_quota";
   if (msg.includes("GMAIL_HTTP_403")) return "gmail_api_forbidden";
   if (msg.includes("GMAIL_HTTP_401")) return "token_expired";
   if (msg.includes("GMAIL_HTTP_429")) return "rate_limited";
@@ -35,7 +36,10 @@ export async function POST(request: NextRequest) {
   // Allow paginated full-inbox sync loops (50 emails per call).
   const rl = checkRateLimit("sync", user.id, 45, 60_000);
   if (!rl.allowed) {
-    const res = jsonNoStore({ error: "Rate limit exceeded", errorCode: "rate_limited" }, { status: 429 });
+    const res = jsonNoStore(
+      { error: "Rate limit exceeded", errorCode: "app_rate_limited", retryAfterSeconds: rl.retryAfterSeconds },
+      { status: 429 }
+    );
     res.headers.set("Retry-After", String(rl.retryAfterSeconds));
     return res;
   }
@@ -202,8 +206,8 @@ export async function POST(request: NextRequest) {
         }
         failedAccounts.push(account.email);
         errorCodes.push(code);
-        // Preserve cursor on rate limits so the client can resume right where it paused.
-        if (code === "rate_limited") {
+        // Preserve cursor on transient rate limits so the client can resume right where it paused.
+        if (code === "rate_limited" || code === "gmail_daily_quota") {
           nextPageToken = requestedPageToken;
           nextAccountIndex = startIdx;
         } else {

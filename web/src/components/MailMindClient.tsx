@@ -70,8 +70,11 @@ const SYNC_ERROR_COPY: Record<string, string> = {
     "Gmail API is not enabled in Google Cloud yet. Click Enable Gmail API, turn it on, wait 30 seconds, then tap Retry.",
   gmail_scope_missing:
     "Read-only Gmail permission was not granted. Click Reconnect, tap Continue on Google's screen, and check the Gmail access box.",
+  gmail_daily_quota:
+    "Google's daily Gmail API quota for this project was reached. Your existing reminders are safe — try again after the quota resets.",
   gmail_api_forbidden:
     "Gmail API access was denied. Enable the Gmail API in Google Cloud or click Reconnect and allow read-only Gmail access.",
+  app_rate_limited: "Too many sync clicks in a row. Please wait a minute and tap Continue sync.",
   missing_refresh_token: "Reconnect your Google account so MailMind can read your recent emails.",
   token_refresh_failed: "Your Google session expired. Please reconnect your account.",
   token_expired: "Your Google access expired. Please reconnect your account.",
@@ -79,6 +82,29 @@ const SYNC_ERROR_COPY: Record<string, string> = {
   no_connected_account: "No Google account is connected yet. Please sign in again.",
   sync_failed: "Could not sync Gmail right now. Please try again."
 };
+
+function cleanDisplayText(input: string): string {
+  return input
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&#(\d+);/g, (_, dec: string) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : " ";
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&apos;|&#39;/gi, "'")
+    .replace(/&(zwnj|zwj|lrm|rlm|shy|ensp|emsp|thinsp);/gi, " ")
+    .replace(/[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202F\u2060-\u206F\uFEFF]+/g, " ")
+    .replace(/[\u00A0\u2000-\u200A\u205F\u3000]/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
 
 function getGmailUrl(sourceType: string, sourceId: string, externalId: string): string | null {
   if (sourceType !== "EMAIL") return null;
@@ -362,15 +388,21 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           errorCode?: string | null;
         };
 
-        if (!res.ok || d.ok === false || d.errorCode === "rate_limited") {
+        if (!res.ok || d.ok === false || d.errorCode === "rate_limited" || d.errorCode === "app_rate_limited" || d.errorCode === "gmail_daily_quota") {
           const code = d.errorCode ?? "sync_failed";
-          if (code === "rate_limited") {
+          if (code === "rate_limited" || code === "app_rate_limited" || code === "gmail_daily_quota") {
             setSyncResume({
               accountIndex: d.nextAccountIndex ?? accountIndex,
               pageToken: d.nextPageToken ?? pageToken
             });
-            setSyncErrorCode("rate_limited");
-            setSyncError("Gmail paused briefly (rate limit). Wait ~30 seconds, then tap Continue sync.");
+            setSyncErrorCode(code);
+            setSyncError(
+              code === "gmail_daily_quota"
+                ? SYNC_ERROR_COPY.gmail_daily_quota
+                : code === "app_rate_limited"
+                  ? SYNC_ERROR_COPY.app_rate_limited
+                  : `Gmail paused briefly (rate limit) after checking ${totalScanned} emails. Wait ~30 seconds, then tap Continue sync.`
+            );
             setStatusMsg("");
             await loadAll();
             return;
@@ -708,7 +740,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           <span>Due: <strong>{fmtDT(r.deadlineMillis)}</strong></span>
           <span>From: {r.sender || r.sourceId}</span>
         </div>
-        {r.sourceSentence && <div className="quote">&ldquo;{r.sourceSentence}&rdquo;</div>}
+        {r.sourceSentence && <div className="quote">&ldquo;{cleanDisplayText(r.sourceSentence)}&rdquo;</div>}
         <div className="card-actions">
           {r.status === "DONE" ? (
             <button className="btn" onClick={() => void patchReminder(r.id, "reopen")}>Reopen</button>
@@ -869,7 +901,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                 {(needsReconnect || syncErrorCode === "gmail_api_forbidden" || syncErrorCode === "gmail_scope_missing") && (
                   <a className="btn btn-primary" href="/api/auth/google">Reconnect</a>
                 )}
-                {syncErrorCode === "rate_limited" && syncResume ? (
+                {(syncErrorCode === "rate_limited" || syncErrorCode === "app_rate_limited") && syncResume ? (
                   <button className="btn btn-primary" onClick={() => void syncGmail(syncResume)} disabled={syncing}>Continue sync</button>
                 ) : (
                   <button className="btn" onClick={() => void syncGmail()} disabled={syncing}>Retry</button>
@@ -984,7 +1016,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           <div className="mail-row-date">{fmtDT(m.receivedAtMillis)}</div>
                         </div>
                         <div className="rem-meta"><span>From: {m.sender || m.accountEmail}</span></div>
-                        {m.snippet && <div className="mail-row-snippet">{m.snippet}</div>}
+                        {m.snippet && <div className="mail-row-snippet">{cleanDisplayText(m.snippet)}</div>}
                         <div className="mail-row-foot">
                           {badges.map((lbl) => (
                             <span key={lbl} className="tag src">{formatGmailLabel(lbl)}</span>
