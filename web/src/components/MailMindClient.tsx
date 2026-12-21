@@ -201,6 +201,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [syncing, setSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState<{ scanned: number; estimated: number; added: number } | null>(null);
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
+  const [skipGmailPrompt, setSkipGmailPrompt] = useState(false);
+  const [gmailConsentChecked, setGmailConsentChecked] = useState(false);
+  const [addAccountConsentOpen, setAddAccountConsentOpen] = useState(false);
+  const [addAccountChecked, setAddAccountChecked] = useState(false);
   const [activeAccountEmail, setActiveAccountEmail] = useState<string>(user.email);
   const [statusMsg, setStatusMsg] = useState("");
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -289,8 +294,10 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       const meData = (await meRes.json()) as { accounts?: AccountInfo[] };
       const list = meData.accounts ?? [];
       setAccounts(list);
+      setAccountsLoaded(true);
       return list;
     } catch {
+      setAccountsLoaded(true);
       return [];
     }
   }, []);
@@ -969,6 +976,66 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const activeAvatarColor = colorIntToHex(activeAccountObj?.color);
   const isViewingPrimary = activeAccountEmail.toLowerCase() === user.email.toLowerCase();
 
+  // Step 2 after basic Google Sign-In: show explicit Gmail permission checkbox before requesting gmail.readonly.
+  if (accountsLoaded && accounts.length === 0 && !skipGmailPrompt) {
+    return (
+      <main className="consent-overlay">
+        <section className="consent-card" aria-labelledby="gmail-consent-title">
+          <h1 id="gmail-consent-title">Allow MailMind to access Gmail</h1>
+          <p>
+            Signed in as <strong>{user.email}</strong>. Connect your Gmail so MailMind can find
+            your upcoming deadlines, bills, e-bills, deliveries, and bus bookings.
+          </p>
+          <ul className="consent-list">
+            <li>Read-only access only — MailMind never sends, edits, or deletes email.</li>
+            <li>Only extracted titles, sender names, due dates, and short deadline lines are saved.</li>
+            <li>Full email bodies and OTP codes are never stored.</li>
+            <li>You can disconnect or delete all your data anytime.</li>
+          </ul>
+          <label className="consent-check">
+            <input
+              type="checkbox"
+              checked={gmailConsentChecked}
+              onChange={(e) => setGmailConsentChecked(e.target.checked)}
+            />
+            <span>
+              I allow MailMind read-only access to my Gmail messages to detect deadlines and reminders.
+            </span>
+          </label>
+          <div className="consent-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!gmailConsentChecked}
+              onClick={() => {
+                window.location.href = `/api/auth/google?mode=gmail&hint=${encodeURIComponent(user.email)}`;
+              }}
+            >
+              Continue &amp; Allow Gmail Access
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setSkipGmailPrompt(true)}
+            >
+              Skip for now
+            </button>
+          </div>
+          <div className="consent-foot">
+            <a href="/privacy">Privacy Policy</a> &middot; <a href="/terms">Terms of Service</a> &middot;{" "}
+            <button
+              type="button"
+              style={{ border: "none", background: "transparent", color: "var(--primary)", cursor: "pointer", fontSize: 12 }}
+              onClick={() => void signOut()}
+            >
+              Sign out
+            </button>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   function renderReminderCard(r: ReminderDTO) {
     const mailUrl = getGmailUrl(r.sourceType, r.sourceId, r.externalId);
     const group = categoryGroupOf(r);
@@ -1095,10 +1162,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   <span>{activeAccountEmail}{isViewingPrimary ? " · Primary" : ""}</span>
                 </div>
 
-                {accounts.length > 0 && (
-                  <div className="acct-list">
-                    <div className="acct-section-label">Google Accounts</div>
-                    {accounts.map((acct) => {
+                <div className="acct-list">
+                  <div className="acct-section-label">Google Accounts</div>
+                  {accounts.map((acct) => {
                       const isCurrent = acct.email.toLowerCase() === activeAccountEmail.toLowerCase();
                       const hex = colorIntToHex(acct.color);
                       return (
@@ -1141,11 +1207,19 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                         </div>
                       );
                     })}
-                    <a className="acct-add-link" href="/api/auth/google?mode=link">
-                      + Add another Google account
-                    </a>
-                  </div>
-                )}
+                    <button
+                      type="button"
+                      className="acct-add-link"
+                      style={{ border: "none", background: "transparent", width: "100%", textAlign: "left", cursor: "pointer" }}
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setAddAccountChecked(false);
+                        setAddAccountConsentOpen(true);
+                      }}
+                    >
+                      {accounts.length === 0 ? "+ Connect Gmail" : "+ Add another Google account"}
+                    </button>
+                </div>
 
                 <div className="menu-sep" />
                 <button className="menu-item" onClick={() => { setUserMenuOpen(false); setAddOpen(true); }}>
@@ -1826,6 +1900,43 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               )}
               <button type="button" className="btn push" onClick={() => setMailDetail(null)}>
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Explicit Gmail consent modal when adding another Google account */}
+      {addAccountConsentOpen && (
+        <div className="modal-backdrop" onClick={() => setAddAccountConsentOpen(false)}>
+          <div className="consent-card" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <h1>Add another Google account</h1>
+            <p>
+              Each connected Gmail account stays separate — switch accounts anytime from your profile button.
+            </p>
+            <label className="consent-check">
+              <input
+                type="checkbox"
+                checked={addAccountChecked}
+                onChange={(e) => setAddAccountChecked(e.target.checked)}
+              />
+              <span>
+                I allow MailMind read-only access to the selected Gmail account to detect deadlines and reminders.
+              </span>
+            </label>
+            <div className="consent-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!addAccountChecked}
+                onClick={() => {
+                  window.location.href = "/api/auth/google?mode=link";
+                }}
+              >
+                Continue &amp; Choose Google Account
+              </button>
+              <button type="button" className="btn" onClick={() => setAddAccountConsentOpen(false)}>
+                Cancel
               </button>
             </div>
           </div>

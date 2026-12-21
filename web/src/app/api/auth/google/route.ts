@@ -4,6 +4,8 @@ import { createPkceChallenge, encryptOAuthTransaction, randomBase64Url } from "@
 import { checkRateLimit } from "@/lib/rateLimit";
 import { getClientIpHashSource, withNoStore } from "@/lib/security";
 
+type AuthMode = "signin" | "gmail" | "link";
+
 export async function GET(request: NextRequest) {
   const origin = getAppOrigin(request);
   const ip = getClientIpHashSource(request);
@@ -21,20 +23,22 @@ export async function GET(request: NextRequest) {
     return withNoStore(NextResponse.redirect(`${origin}/?authError=server_config`));
   }
 
+  const rawMode = request.nextUrl.searchParams.get("mode");
+  const modeParam: AuthMode = rawMode === "link" ? "link" : rawMode === "gmail" ? "gmail" : "signin";
+  const loginHint = (request.nextUrl.searchParams.get("hint") ?? "").trim().slice(0, 120);
+
   // Ensure the OAuth state cookie is set on the exact canonical host that Google redirects back to.
   const requestHost = request.headers.get("x-forwarded-host") || request.headers.get("host") || request.nextUrl.host;
   const canonicalHost = new URL(origin).host;
-  const modeParam = request.nextUrl.searchParams.get("mode") === "link" ? "link" : "signin";
-  const loginHint = (request.nextUrl.searchParams.get("hint") ?? "").trim().slice(0, 120);
   if (requestHost && canonicalHost && requestHost !== canonicalHost) {
     const nextUrl = new URL(`${origin}/api/auth/google`);
-    if (modeParam === "link") nextUrl.searchParams.set("mode", "link");
+    if (modeParam !== "signin") nextUrl.searchParams.set("mode", modeParam);
     if (loginHint) nextUrl.searchParams.set("hint", loginHint);
     return withNoStore(NextResponse.redirect(nextUrl.toString()));
   }
 
   let ownerUserId: string | null = null;
-  if (modeParam === "link") {
+  if (modeParam === "link" || modeParam === "gmail") {
     const currentUser = await getServerSessionUser();
     if (!currentUser) {
       return withNoStore(NextResponse.redirect(`${origin}/?authError=invalid_state`));
@@ -60,19 +64,32 @@ export async function GET(request: NextRequest) {
     })
   );
 
+  // Incremental OAuth:
+  // - mode=signin requests basic identity only (no scary Gmail warning on initial sign-in).
+  // - mode=gmail / mode=link requests read-only Gmail access only after the user checks the in-app consent box.
+  const requestsGmail = modeParam === "gmail" || modeParam === "link";
+  const scope = requestsGmail
+    ? "openid email profile https://www.googleapis.com/auth/gmail.readonly"
+    : "openid email profile";
+
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri,
     response_type: "code",
-    scope: "openid email profile https://www.googleapis.com/auth/gmail.readonly",
-    access_type: "offline",
-    prompt: modeParam === "link" ? "select_account consent" : "consent",
+    scope,
     include_granted_scopes: "true",
     code_challenge: codeChallenge,
     code_challenge_method: "S256",
     nonce,
     state
   });
+
+  if (requestsGmail) {
+    params.set("access_type", "offline");
+    params.set("prompt", modeParam === "link" ? "select_account consent" : "consent");
+  } else {
+    params.set("prompt", "select_account");
+  }
   if (loginHint && loginHint.includes("@")) {
     params.set("login_hint", loginHint);
   }

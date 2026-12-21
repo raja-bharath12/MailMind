@@ -27,7 +27,7 @@ interface OAuthTx {
   state: string;
   codeVerifier: string;
   nonce: string;
-  mode?: "signin" | "link";
+  mode?: "signin" | "gmail" | "link";
   ownerUserId?: string | null;
   exp: number;
 }
@@ -95,8 +95,8 @@ export async function GET(request: NextRequest) {
     return redirectWithAuthError(origin, "invalid_state", isHttps);
   }
 
-  const isLinking = tx.mode === "link";
-  if (isLinking) {
+  const isGmailGrant = tx.mode === "gmail" || tx.mode === "link";
+  if (isGmailGrant) {
     const currentUser = await getServerSessionUser();
     if (!currentUser || !tx.ownerUserId || !timingSafeEqualStrings(currentUser.id, tx.ownerUserId)) {
       metric("mailmind.auth.callback", 1, { outcome: "link_session_mismatch" });
@@ -142,7 +142,7 @@ export async function GET(request: NextRequest) {
     }
 
     const grantedScopes = new Set((tokenData.scope ?? "").split(/\s+/).filter(Boolean));
-    if (!grantedScopes.has(GMAIL_READONLY_SCOPE)) {
+    if (isGmailGrant && !grantedScopes.has(GMAIL_READONLY_SCOPE)) {
       metric("mailmind.auth.callback", 1, { outcome: "scope_denied" });
       return redirectWithAuthError(origin, "scope_denied", isHttps);
     }
@@ -156,9 +156,10 @@ export async function GET(request: NextRequest) {
 
     const now = Date.now();
     const sql = getSql();
-    const targetUserId = isLinking && tx.ownerUserId ? tx.ownerUserId : verified.sub;
+    const targetUserId = isGmailGrant && tx.ownerUserId ? tx.ownerUserId : verified.sub;
 
-    if (!isLinking) {
+    if (!isGmailGrant) {
+      // Step 1: basic sign-in creates/updates the user profile without requesting Gmail access yet.
       await sql`
         INSERT INTO users (id, email, display_name, created_at, updated_at)
         VALUES (${verified.sub}, ${verified.email}, ${verified.name}, ${now}, ${now})
@@ -167,8 +168,27 @@ export async function GET(request: NextRequest) {
           display_name = EXCLUDED.display_name,
           updated_at = EXCLUDED.updated_at
       `;
+
+      const cookieValue = createSessionCookieValue({
+        id: verified.sub,
+        email: verified.email,
+        displayName: verified.name
+      });
+
+      const response = NextResponse.redirect(`${origin}/`);
+      clearOAuthCookie(response, isHttps);
+      response.cookies.set(getSessionCookieName(isHttps), cookieValue, {
+        httpOnly: true,
+        secure: isHttps,
+        sameSite: "lax",
+        path: "/",
+        maxAge: SESSION_TTL_SECONDS
+      });
+      metric("mailmind.auth.callback", 1, { outcome: "signin_success" });
+      return withNoStore(response);
     }
 
+    // Step 2: user checked the in-app Gmail consent box and granted read-only Gmail access.
     const existingCountRows = (await sql`
       SELECT COUNT(*)::int AS cnt FROM google_accounts WHERE user_id = ${targetUserId}
     `) as Array<{ cnt: number }>;
@@ -197,30 +217,9 @@ export async function GET(request: NextRequest) {
       `;
     }
 
-    // Keep the primary session intact when linking an additional Google account.
-    if (isLinking) {
-      const response = NextResponse.redirect(`${origin}/?linkedAccount=${encodeURIComponent(verified.email)}`);
-      clearOAuthCookie(response, isHttps);
-      metric("mailmind.auth.callback", 1, { outcome: "linked" });
-      return withNoStore(response);
-    }
-
-    const cookieValue = createSessionCookieValue({
-      id: verified.sub,
-      email: verified.email,
-      displayName: verified.name
-    });
-
-    const response = NextResponse.redirect(`${origin}/`);
+    const response = NextResponse.redirect(`${origin}/?linkedAccount=${encodeURIComponent(verified.email)}`);
     clearOAuthCookie(response, isHttps);
-    response.cookies.set(getSessionCookieName(isHttps), cookieValue, {
-      httpOnly: true,
-      secure: isHttps,
-      sameSite: "lax",
-      path: "/",
-      maxAge: SESSION_TTL_SECONDS
-    });
-    metric("mailmind.auth.callback", 1, { outcome: "success" });
+    metric("mailmind.auth.callback", 1, { outcome: tx.mode === "link" ? "linked" : "gmail_granted" });
     return withNoStore(response);
   } catch {
     metric("mailmind.auth.callback", 1, { outcome: "error" });
