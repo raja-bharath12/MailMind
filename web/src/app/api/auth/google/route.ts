@@ -10,6 +10,13 @@ export async function GET(request: NextRequest) {
     return NextResponse.redirect(`${origin}/?authError=server_config`);
   }
 
+  // Ensure the OAuth state cookie is set on the exact canonical host that Google redirects back to.
+  const requestHost = request.headers.get("x-forwarded-host") || request.headers.get("host") || request.nextUrl.host;
+  const canonicalHost = new URL(origin).host;
+  if (requestHost && canonicalHost && requestHost !== canonicalHost) {
+    return NextResponse.redirect(`${origin}/api/auth/google`);
+  }
+
   const redirectUri = `${origin}/api/auth/callback/google`;
   const state = randomStateToken();
 
