@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MailMind</string>
+    <string name="login_tagline">Turn mail and messages into prioritized deadlines.</string>
+    <string name="login_privacy_title">Private by design</string>
+    <string name="login_privacy_body">Read-only access. Only dates and titles are stored. Tokens are never saved or logged.</string>
+    <string name="btn_sign_in_google">Sign in with Google</string>
+    <string name="login_signing_in">Signing in with Google…</string>
+    <string name="login_milestone_note">Extract → Prioritize → Notify</string>
+    <string name="login_config_missing">Google OAuth Web Client ID is not configured yet. Add GOOGLE_WEB_CLIENT_ID=&lt;your-web-client-id&gt; to local.properties and rebuild.</string>
+    <string name="login_no_credential">No Google account available for sign-in. Add a Google account on this device and make sure it is added as a test user on your OAuth consent screen.</string>
+    <string name="login_cancelled">Sign-in was cancelled. Tap the button to try again.</string>
+    <string name="login_unsupported">Google sign-in is not supported on this device configuration.</string>
+    <string name="login_generic_error">Unable to sign in right now. Check your Google Cloud OAuth setup and try again.</string>
+
+    <string name="cd_refresh">Sync emails</string>
+    <string name="cd_account_menu">Account options</string>
+    <string name="cd_work_done_chart">Open Work Done chart</string>
+    <string name="cd_mailmind_logo">MailMind logo</string>
+    <string name="cd_empty_inbox">All caught up</string>
+    <string name="menu_sign_out">Sign out</string>
+
+    <string name="tab_today">Today</string>
+    <string name="tab_week">This week</string>
+    <string name="tab_later">Later</string>
+    <string name="tab_overdue">Overdue</string>
+    <string name="tab_notifications">Notifications</string>
+
+    <string name="work_done_title">Work Done</string>
+    <string name="work_done_subtitle">Track completed vs pending tasks</string>
+    <string name="range_day">Day</string>
+    <string name="range_month">Month</string>
+    <string name="range_year">Year</string>
+    <string name="legend_completed">Completed</string>
+    <string name="legend_pending">Pending</string>
+    <string name="legend_overdue">Overdue</string>
+    <string name="btn_close">Close</string>
+
+    <string name="home_syncing">Syncing &amp; extracting deadlines…</string>
+    <string name="home_authorizing">Authorizing read-only Gmail access…</string>
+    <string name="home_summary_format">%1$d due today · %2$d this week</string>
+    <string name="home_empty_title">You\'re all caught up</string>
+    <string name="home_empty_subtitle">Pull down to sync Gmail or tap Set Reminder below.</string>
+    <string name="notif_empty_title">No notifications yet</string>
+    <string name="notif_empty_subtitle">When a reminder reaches its scheduled time, it appears here and in your status bar.</string>
+    <string name="btn_set_reminder">Set Reminder</string>
+    <string name="action_mark_all_read">Mark all read</string>
+    <string name="action_clear_read">Clear read</string>
+
+    <string name="action_done">Done</string>
+    <string name="action_yes_completed">Yes, Done</string>
+    <string name="action_snooze_1h">Snooze 1h</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_save_schedule">Save &amp; Schedule</string>
+    <string name="action_undo">Undo</string>
+    <string name="action_important">Important</string>
+    <string name="action_not_important">Not important</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_reconnect">Reconnect</string>
+
+    <string name="badge_check_date">Check date</string>
+    <string name="badge_source_deleted">Source deleted</string>
+    <string name="badge_morning_630">6:30 AM</string>
+    <string name="dialog_remove_title">Remove reminder?</string>
+    <string name="dialog_remove_message">This cancels its scheduled alerts and removes it from your list and Work Done chart.</string>
+    <string name="snackbar_done">Marked done</string>
+    <string name="snackbar_dismissed">Reminder dismissed</string>
+    <string name="snackbar_removed">Reminder removed</string>
+    <string name="snackbar_snoozed">Snoozed for 1 hour</string>
+    <string name="snackbar_feedback_saved">Feedback saved</string>
+    <string name="snackbar_reminder_saved">Reminder scheduled</string>
+
+    <string name="detail_title">Reminder details</string>
+    <string name="detail_from_label">From</string>
+    <string name="detail_source_label">Source</string>
+    <string name="detail_quote_label">Extracted sentence</string>
+    <string name="detail_not_found">This reminder is no longer available.</string>
+
+    <string name="edit_title_new">Set Reminder</string>
+    <string name="edit_title_existing">Edit Reminder</string>
+    <string name="edit_hint_title">Title</string>
+    <string name="edit_hint_sender">Sender or source (optional)</string>
+    <string name="edit_hint_note">Note or context (optional)</string>
+    <string name="edit_label_deadline">Deadline date &amp; time</string>
+    <string name="edit_label_alert">Alert exactly at deadline time</string>
+    <string name="edit_label_morning">Remind in the morning (6:30 AM) on due day</string>
+    <string name="edit_label_followup">Ask afterwards: "Did you complete this task?"</string>
+    <string name="edit_label_category">Task type</string>
+    <string name="edit_label_priority">Priority</string>
+    <string name="edit_btn_pick_date">Date</string>
+    <string name="edit_btn_pick_time">Time</string>
+    <string name="edit_use_default_offsets">Default (6:30 AM + 1d &amp; 2h before deadline)</string>
+    <string name="edit_error_title_required">Enter a title for this reminder</string>
+
+    <string name="channel_high_name">Urgent reminders</string>
+    <string name="channel_high_desc">WhatsApp-style heads-up alerts with sound and vibration</string>
+    <string name="channel_normal_name">Reminders</string>
+    <string name="channel_normal_desc">Scheduled deadline reminders</string>
+    <string name="channel_digest_name">Daily digest</string>
+    <string name="channel_digest_desc">Optional daily summary of upcoming deadlines</string>
+
+    <string name="error_offline">You appear to be offline. Connect to the internet and try again.</string>
+    <string name="error_auth_expired">Gmail access needs authorization. Tap Reconnect to grant read-only permission.</string>
+    <string name="error_forbidden">Gmail read-only access was denied or quota is exhausted. Confirm the Gmail API is enabled and this account is a test user.</string>
+    <string name="error_rate_limited">Gmail API rate limit reached. Please wait a moment and retry.</string>
+    <string name="error_server">Gmail is temporarily unavailable. Please try again shortly.</string>
+    <string name="error_unknown">Could not sync emails right now. Please try again.</string>
+    <string name="error_auth_cancelled">Gmail permission was cancelled. Tap Reconnect when you are ready.</string>
+</resources>

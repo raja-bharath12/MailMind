@@ -1,0 +1,106 @@
+import { metric } from "@vercel/functions";
+import { NextRequest, NextResponse } from "next/server";
+import { buildFollowupQuestion, buildMorningMessage, computeMorning630Millis } from "@/lib/analyzer";
+import { authenticateRequest } from "@/lib/auth";
+import { getSql } from "@/lib/db";
+import type { AlertKind, NotificationDTO, Priority, SourceType, TaskCategory } from "@/lib/types";
+
+const FOLLOWUP_DELAY_MS = 15 * 60 * 1000;
+
+export async function POST(request: NextRequest) {
+  const user = await authenticateRequest(request);
+  if (!user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const sql = getSql();
+  const now = Date.now();
+  const active = (await sql`
+    SELECT * FROM reminders WHERE user_id = ${user.id} AND status = 'ACTIVE'
+  `) as Record<string, unknown>[];
+
+  const triggered: NotificationDTO[] = [];
+
+  for (const r of active) {
+    const id = Number(r.id);
+    const title = String(r.title);
+    const sender = String(r.sender);
+    const sourceType = String(r.source_type) as SourceType;
+    const priority = String(r.priority) as Priority;
+    const category = String(r.task_category) as TaskCategory;
+    const deadlineMillis = Number(r.deadline_millis);
+    const customAt = Number(r.custom_remind_at_millis);
+    const morningEnabled = Boolean(r.morning_reminder_enabled);
+    const followupEnabled = Boolean(r.followup_check_enabled);
+    const notifiedMainAt = Number(r.notified_main_at);
+    const notifiedFollowupAt = Number(r.notified_followup_at);
+
+    const morningAt = computeMorning630Millis(deadlineMillis);
+    const mainTrigger =
+      customAt > 0
+        ? customAt
+        : morningEnabled && morningAt < deadlineMillis && morningAt <= now
+          ? morningAt
+          : deadlineMillis - 2 * 60 * 60 * 1000;
+
+    if (mainTrigger <= now && notifiedMainAt < mainTrigger) {
+      const kind: AlertKind = customAt === 0 && morningEnabled && mainTrigger === morningAt ? "MORNING" : "DUE";
+      const dueLabel = new Date(deadlineMillis).toLocaleString("en-US", {
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+      });
+      const message =
+        kind === "MORNING"
+          ? buildMorningMessage(category, title, dueLabel)
+          : `Reminder due at ${dueLabel}${sender ? ` (${sender})` : ""}.`;
+
+      await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id}`;
+      const rows = (await sql`
+        INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
+        VALUES (${user.id}, ${id}, ${kind}, ${title}, ${sender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
+        RETURNING *
+      `) as Record<string, unknown>[];
+      triggered.push({
+        id: Number(rows[0].id),
+        reminderId: id,
+        kind,
+        title,
+        sender,
+        sourceType,
+        priority,
+        message,
+        deadlineMillis,
+        firedAtMillis: now,
+        isRead: false
+      });
+    }
+
+    const followAt = Math.max(deadlineMillis, customAt) + FOLLOWUP_DELAY_MS;
+    if (followupEnabled && followAt <= now && notifiedFollowupAt < followAt) {
+      const message = buildFollowupQuestion(category, title);
+      await sql`UPDATE reminders SET notified_followup_at = ${now} WHERE id = ${id}`;
+      const rows = (await sql`
+        INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
+        VALUES (${user.id}, ${id}, 'FOLLOWUP', ${title}, ${sender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
+        RETURNING *
+      `) as Record<string, unknown>[];
+      triggered.push({
+        id: Number(rows[0].id),
+        reminderId: id,
+        kind: "FOLLOWUP",
+        title,
+        sender,
+        sourceType,
+        priority,
+        message,
+        deadlineMillis,
+        firedAtMillis: now,
+        isRead: false
+      });
+    }
+  }
+
+  if (triggered.length > 0) {
+    metric("mailmind.alerts.triggered", triggered.length, { outcome: "success" });
+  }
+  return NextResponse.json({ triggered });
+}

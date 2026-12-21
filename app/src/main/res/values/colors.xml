@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="color_background">#F4F6FB</color>
+    <color name="color_surface">#FFFFFF</color>
+    <color name="color_surface_variant">#EEF2F9</color>
+    <color name="color_primary">#3B5BDB</color>
+    <color name="color_on_primary">#FFFFFF</color>
+    <color name="color_primary_container">#E0E7FF</color>
+    <color name="color_on_primary_container">#1E2E7A</color>
+    <color name="color_secondary">#475569</color>
+    <color name="color_text_primary">#0F172A</color>
+    <color name="color_text_secondary">#475569</color>
+    <color name="color_outline">#CBD5E1</color>
+    <color name="color_outline_subtle">#E2E8F0</color>
+    <color name="color_error">#C92A2A</color>
+    <color name="color_error_container">#FEE2E2</color>
+    <color name="color_on_error_container">#7F1D1D</color>
+
+    <color name="color_prio_high">#DC2626</color>
+    <color name="color_prio_high_bg">#FEE2E2</color>
+    <color name="color_prio_high_fg">#991B1B</color>
+    <color name="color_prio_medium">#D97706</color>
+    <color name="color_prio_medium_bg">#FEF3C7</color>
+    <color name="color_prio_medium_fg">#92400E</color>
+    <color name="color_prio_low">#059669</color>
+    <color name="color_prio_low_bg">#D1FAE5</color>
+    <color name="color_prio_low_fg">#065F46</color>
+
+    <color name="color_badge_important_bg">#FEF3C7</color>
+    <color name="color_badge_important_fg">#92400E</color>
+    <color name="color_badge_starred_bg">#E0E7FF</color>
+    <color name="color_badge_starred_fg">#3730A3</color>
+    <color name="color_google_btn_bg">#FFFFFF</color>
+    <color name="color_google_btn_fg">#1F2937</color>
+    <color name="color_google_btn_stroke">#CBD5E1</color>
+    <color name="color_notif_unread_bg">#EEF2FF</color>
+    <color name="color_notif_badge">#EF4444</color>
+</resources>

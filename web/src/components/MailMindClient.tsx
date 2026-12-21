@@ -1,0 +1,498 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import type { NotificationDTO, Priority, ReminderDTO, SessionUser, TaskCategory } from "@/lib/types";
+
+type ReminderBucket = "today" | "week" | "later" | "overdue" | "done";
+type TabKey = ReminderBucket | "notifications";
+
+interface WorkDoneResponse {
+  range: "day" | "month" | "year";
+  value: string;
+  total: number;
+  completed: number;
+  pending: number;
+  overdue: number;
+  pct: number;
+  buckets: Array<{ label: string; completed: number; pending: number; overdue: number }>;
+  tasks: Array<{ id: number; title: string; taskCategory: string; status: string; deadlineMillis: number }>;
+}
+
+const CAT_LABELS: Record<string, string> = {
+  ASSESSMENT: "Assessment",
+  INTERVIEW: "Interview",
+  PAYMENT: "Payment",
+  MEETING: "Meeting",
+  IMPORTANT_WORK: "Important Work"
+};
+
+function toYmd(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function fmtDT(ms: number): string {
+  return new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function bucketOf(r: ReminderDTO, now: number): ReminderBucket {
+  if (r.status === "DONE") return "done";
+  if (r.deadlineMillis < now) return "overdue";
+  const endToday = new Date(now);
+  endToday.setHours(23, 59, 59, 999);
+  if (r.deadlineMillis <= endToday.getTime()) return "today";
+  if (r.deadlineMillis <= now + 7 * 86400000) return "week";
+  return "later";
+}
+
+export default function MailMindClient({ user }: { user: SessionUser }) {
+  const [tab, setTab] = useState<TabKey>("today");
+  const [reminders, setReminders] = useState<ReminderDTO[]>([]);
+  const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
+  const [toasts, setToasts] = useState<NotificationDTO[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [statusMsg, setStatusMsg] = useState("");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [chartRange, setChartRange] = useState<"day" | "month" | "year">("day");
+  const [chartValue, setChartValue] = useState(toYmd(Date.now()));
+  const [workDone, setWorkDone] = useState<WorkDoneResponse | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [dark, setDark] = useState(false);
+
+  // Add reminder form state
+  const [title, setTitle] = useState("");
+  const [sender, setSender] = useState("");
+  const [category, setCategory] = useState<TaskCategory | "AUTO">("AUTO");
+  const [priority, setPriority] = useState<Priority>("MEDIUM");
+  const [when, setWhen] = useState(() => {
+    const d = new Date(Date.now() + 3600000);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  });
+  const [note, setNote] = useState("");
+
+  const loadAll = useCallback(async () => {
+    const [rRes, nRes] = await Promise.all([
+      fetch("/api/reminders", { cache: "no-store" }),
+      fetch("/api/notifications", { cache: "no-store" })
+    ]);
+    if (rRes.ok) {
+      const data = (await rRes.json()) as { reminders: ReminderDTO[] };
+      setReminders(data.reminders);
+    }
+    if (nRes.ok) {
+      const data = (await nRes.json()) as { notifications: NotificationDTO[] };
+      setNotifications(data.notifications);
+    }
+  }, []);
+
+  const loadWorkDone = useCallback(async (range: "day" | "month" | "year", value: string) => {
+    const res = await fetch(`/api/work-done?range=${range}&value=${encodeURIComponent(value)}`, { cache: "no-store" });
+    if (res.ok) {
+      setWorkDone((await res.json()) as WorkDoneResponse);
+    }
+  }, []);
+
+  const checkAlerts = useCallback(async () => {
+    const res = await fetch("/api/alerts/check", { method: "POST" });
+    if (!res.ok) return;
+    const data = (await res.json()) as { triggered: NotificationDTO[] };
+    if (data.triggered.length > 0) {
+      setToasts((prev) => [...data.triggered, ...prev].slice(0, 4));
+      setNotifications((prev) => [...data.triggered, ...prev]);
+      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+        data.triggered.forEach((n) => new Notification(`MailMind · ${n.title}`, { body: n.message }));
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    }
+    void loadAll();
+    void checkAlerts();
+    const timer = setInterval(() => void checkAlerts(), 30000);
+    return () => clearInterval(timer);
+  }, [loadAll, checkAlerts]);
+
+  useEffect(() => {
+    if (drawerOpen) {
+      void loadWorkDone(chartRange, chartValue);
+    }
+  }, [drawerOpen, chartRange, chartValue, loadWorkDone]);
+
+  useEffect(() => {
+    if (dark) document.documentElement.setAttribute("data-theme", "dark");
+    else document.documentElement.removeAttribute("data-theme");
+  }, [dark]);
+
+  async function syncGmail() {
+    setSyncing(true);
+    setStatusMsg("Syncing Gmail…");
+    try {
+      const res = await fetch("/api/sync", { method: "POST" });
+      if (res.ok) {
+        const d = (await res.json()) as { scanned: number; added: number };
+        setStatusMsg(`Scanned ${d.scanned} emails · added ${d.added}`);
+        await loadAll();
+        await checkAlerts();
+      } else {
+        setStatusMsg("Sync failed");
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function patchReminder(id: number, action: "done" | "snooze_1h" | "reopen") {
+    await fetch(`/api/reminders/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action })
+    });
+    setToasts((prev) => prev.filter((t) => t.reminderId !== id));
+    await loadAll();
+    if (drawerOpen) await loadWorkDone(chartRange, chartValue);
+  }
+
+  async function removeReminder(id: number) {
+    await fetch(`/api/reminders/${id}`, { method: "DELETE" });
+    setToasts((prev) => prev.filter((t) => t.reminderId !== id));
+    await loadAll();
+    if (drawerOpen) await loadWorkDone(chartRange, chartValue);
+  }
+
+  async function markAllRead() {
+    await fetch("/api/notifications", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "mark_all_read" })
+    });
+    await loadAll();
+  }
+
+  async function saveReminder(e: React.FormEvent) {
+    e.preventDefault();
+    const deadlineMillis = new Date(when).getTime();
+    if (!title.trim() || !Number.isFinite(deadlineMillis)) return;
+    await fetch("/api/reminders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: title.trim(),
+        sender: sender.trim(),
+        taskCategory: category,
+        priority,
+        sourceType: "MANUAL",
+        sourceSentence: note.trim(),
+        deadlineMillis,
+        morningReminderEnabled: true,
+        followupCheckEnabled: true
+      })
+    });
+    setAddOpen(false);
+    setTitle("");
+    setSender("");
+    setNote("");
+    await loadAll();
+  }
+
+  async function signOut() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    window.location.href = "/";
+  }
+
+  const now = Date.now();
+  const counts = { today: 0, week: 0, later: 0, overdue: 0, done: 0 };
+  reminders.forEach((r) => { counts[bucketOf(r, now)]++; });
+  const unreadCount = notifications.filter((n) => !n.isRead).length;
+  const tabTitle: Record<TabKey, string> = {
+    today: "Today",
+    week: "This week",
+    later: "Later",
+    overdue: "Overdue",
+    notifications: "Notifications",
+    done: "Completed"
+  };
+
+  const visibleReminders = reminders.filter((r) => bucketOf(r, now) === tab);
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <div className="brand">MailMind</div>
+        <button className="add-cta" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
+
+        <div className="nav-label">Schedule</div>
+        {(["today", "week", "later", "overdue"] as ReminderBucket[]).map((k) => (
+          <button key={k} className={`nav-btn ${tab === k ? "active" : ""}`} onClick={() => setTab(k)}>
+            {tabTitle[k]} <span className="nav-badge">{counts[k]}</span>
+          </button>
+        ))}
+
+        <div className="nav-label">Alerts &amp; Progress</div>
+        <button className={`nav-btn ${tab === "notifications" ? "active" : ""}`} onClick={() => setTab("notifications")}>
+          Notifications {unreadCount > 0 && <span className="nav-badge red">{unreadCount}</span>}
+        </button>
+        <button className="nav-btn" onClick={() => setDrawerOpen(true)}>
+          Work Done Chart
+        </button>
+        <button className={`nav-btn ${tab === "done" ? "active" : ""}`} onClick={() => setTab("done")}>
+          Completed <span className="nav-badge">{counts.done}</span>
+        </button>
+
+        <div className="spacer" />
+        <button className="nav-btn" onClick={() => void syncGmail()} disabled={syncing}>
+          {syncing ? "Syncing…" : "Sync Gmail"}
+        </button>
+        <button className="nav-btn" onClick={() => { if ("Notification" in window) void Notification.requestPermission(); }}>
+          Enable OS popups
+        </button>
+        <button className="nav-btn" onClick={() => setDark((d) => !d)}>
+          {dark ? "Light mode" : "Dark mode"}
+        </button>
+        <button className="nav-btn" onClick={() => void signOut()}>Sign out ({user.displayName || user.email})</button>
+        {statusMsg && <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "8px 12px" }}>{statusMsg}</div>}
+      </aside>
+
+      <div className="main">
+        {/* Minimal header: clean page title only */}
+        <header className="topbar">
+          <div className="page-title">{tabTitle[tab]}</div>
+        </header>
+
+        <div className="container">
+          <div className="stats-grid">
+            <div className="stat-card" onClick={() => setTab("today")}><div className="stat-k">Due Today</div><div className="stat-v">{counts.today}</div></div>
+            <div className="stat-card" onClick={() => setTab("week")}><div className="stat-k">This Week</div><div className="stat-v">{counts.week}</div></div>
+            <div className="stat-card" onClick={() => setTab("notifications")}><div className="stat-k">Unread Alerts</div><div className="stat-v red">{unreadCount}</div></div>
+            <div className="stat-card" onClick={() => setDrawerOpen(true)}><div className="stat-k">Work Done</div><div className="stat-v green">{counts.done}</div></div>
+          </div>
+
+          {tab === "notifications" ? (
+            <>
+              {notifications.length > 0 && (
+                <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
+                  <button className="btn" onClick={() => void markAllRead()}>Mark all read</button>
+                </div>
+              )}
+              <div className="cards-grid">
+                {notifications.length === 0 ? (
+                  <div className="empty"><h3>No alerts yet</h3><p>Scheduled 6:30 AM morning reminders and completion checks appear here when due.</p></div>
+                ) : (
+                  notifications.map((n) => (
+                    <div key={n.id} className={`rem-card prio-${n.kind === "FOLLOWUP" ? "HIGH" : "LOW"} ${n.isRead ? "" : "unread"}`}>
+                      <div className="tags">
+                        <span className="tag cat">{n.kind === "FOLLOWUP" ? "Completion Check" : n.kind === "MORNING" ? "Morning 6:30 AM" : "Due Alert"}</span>
+                        <span className="tag src">{n.sender || n.sourceType}</span>
+                      </div>
+                      <div className="rem-title">{n.title}</div>
+                      <div className="rem-meta"><span>{n.message}</span></div>
+                      <div className="card-actions">
+                        {n.reminderId && (
+                          <>
+                            <button className="btn btn-wa" onClick={() => void patchReminder(n.reminderId!, "done")}>Yes, Done</button>
+                            <button className="btn" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>Snooze 1h</button>
+                            <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(n.reminderId!)}>Remove</button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="cards-grid">
+              {visibleReminders.length === 0 ? (
+                <div className="empty"><h3>You&apos;re all caught up</h3><p>Sync Gmail or add a reminder from the sidebar.</p></div>
+              ) : (
+                visibleReminders.map((r) => (
+                  <div key={r.id} className={`rem-card prio-${r.priority}`}>
+                    <div className="tags">
+                      <span className={`tag ${r.priority}`}>{r.priority}</span>
+                      <span className="tag cat">{CAT_LABELS[r.taskCategory] ?? "Important Work"}</span>
+                      <span className="tag src">{r.sourceType}</span>
+                    </div>
+                    <div className="rem-title">{r.title}</div>
+                    <div className="rem-meta">
+                      <span>Due: <strong>{fmtDT(r.deadlineMillis)}</strong></span>
+                      <span>From: {r.sender || r.sourceId}</span>
+                    </div>
+                    {r.sourceSentence && <div className="quote">&ldquo;{r.sourceSentence}&rdquo;</div>}
+                    <div className="card-actions">
+                      {r.status === "DONE" ? (
+                        <button className="btn" onClick={() => void patchReminder(r.id, "reopen")}>Reopen</button>
+                      ) : (
+                        <>
+                          <button className="btn btn-wa" onClick={() => void patchReminder(r.id, "done")}>Done</button>
+                          <button className="btn" onClick={() => void patchReminder(r.id, "snooze_1h")}>Snooze 1h</button>
+                        </>
+                      )}
+                      <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(r.id)}>Remove</button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Mobile bottom nav */}
+      <nav className="bottom-nav">
+        <button className={`bnav-btn ${tab === "today" ? "active" : ""}`} onClick={() => setTab("today")}>Today</button>
+        <button className={`bnav-btn ${tab === "week" ? "active" : ""}`} onClick={() => setTab("week")}>Week</button>
+        <button className={`bnav-btn ${tab === "notifications" ? "active" : ""}`} onClick={() => setTab("notifications")}>Alerts{unreadCount ? ` (${unreadCount})` : ""}</button>
+        <button className="bnav-btn" onClick={() => setDrawerOpen(true)}>Chart</button>
+        <button className="bnav-btn" onClick={() => setAddOpen(true)}>Add</button>
+      </nav>
+
+      {/* Slide-out Work Done drawer */}
+      {drawerOpen && (
+        <>
+          <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} />
+          <aside className="drawer">
+            <div className="drawer-head">
+              <div><strong>Work Done</strong></div>
+              <button className="btn" onClick={() => setDrawerOpen(false)}>Close</button>
+            </div>
+            <div className="drawer-body">
+              <div className="seg">
+                {(["day", "month", "year"] as const).map((r) => (
+                  <button
+                    key={r}
+                    className={chartRange === r ? "active" : ""}
+                    onClick={() => {
+                      setChartRange(r);
+                      const nowStr = toYmd(Date.now());
+                      setChartValue(r === "day" ? nowStr : r === "month" ? nowStr.slice(0, 7) : nowStr.slice(0, 4));
+                    }}
+                  >
+                    {r[0].toUpperCase() + r.slice(1)}
+                  </button>
+                ))}
+              </div>
+              <div className="picker-row">
+                {chartRange === "day" && <input type="date" value={chartValue} onChange={(e) => setChartValue(e.target.value)} />}
+                {chartRange === "month" && <input type="month" value={chartValue} onChange={(e) => setChartValue(e.target.value)} />}
+                {chartRange === "year" && (
+                  <select value={chartValue} onChange={(e) => setChartValue(e.target.value)}>
+                    <option value="2025">2025</option>
+                    <option value="2026">2026</option>
+                    <option value="2027">2027</option>
+                  </select>
+                )}
+              </div>
+              {workDone && (
+                <>
+                  <div className="chart-box">
+                    <div style={{ fontWeight: 700, marginBottom: 10 }}>
+                      {workDone.completed} / {workDone.total} completed ({workDone.pct}%)
+                    </div>
+                    <svg width="100%" height="150" viewBox="0 0 360 150">
+                      <line x1="8" y1="126" x2="352" y2="126" stroke="var(--border-strong)" strokeWidth="1" />
+                      {(() => {
+                        const maxV = Math.max(1, ...workDone.buckets.map((b) => b.completed + b.pending + b.overdue));
+                        const slot = 344 / Math.max(1, workDone.buckets.length);
+                        const bw = Math.min(26, slot * 0.56);
+                        return workDone.buckets.map((b, i) => {
+                          const x = 8 + i * slot + (slot - bw) / 2;
+                          let y = 126;
+                          const scale = 104 / maxV;
+                          const parts: Array<[number, string]> = [
+                            [b.completed, "var(--low)"],
+                            [b.pending, "var(--primary)"],
+                            [b.overdue, "var(--high)"]
+                          ];
+                          return (
+                            <g key={`${b.label}-${i}`}>
+                              {parts.map(([val, col], pi) => {
+                                const h = val * scale;
+                                if (h <= 0) return null;
+                                y -= h;
+                                return <rect key={pi} x={x} y={y} width={bw} height={h} rx="3" fill={col} />;
+                              })}
+                              <text x={x + bw / 2} y="143" textAnchor="middle" fontSize="10" fill="var(--text-muted)">{b.label}</text>
+                            </g>
+                          );
+                        });
+                      })()}
+                    </svg>
+                  </div>
+                  {workDone.tasks.map((t) => (
+                    <div key={t.id} className="drawer-task">
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontWeight: 650, fontSize: 13.5, textDecoration: t.status === "DONE" ? "line-through" : "none" }}>{t.title}</div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{CAT_LABELS[t.taskCategory] ?? "Task"} · {fmtDT(t.deadlineMillis)}</div>
+                      </div>
+                      {t.status !== "DONE" && <button className="btn btn-primary" onClick={() => void patchReminder(t.id, "done")}>Done</button>}
+                      <button className="btn btn-danger-ghost" onClick={() => void removeReminder(t.id)}>Remove</button>
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+          </aside>
+        </>
+      )}
+
+      {/* WhatsApp-style alert toasts */}
+      {toasts.length > 0 && (
+        <div className="wa-stack">
+          {toasts.map((t) => (
+            <div key={t.id} className="wa-toast">
+              <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--wa-green)" }}>MailMind · {t.kind === "FOLLOWUP" ? "Completed?" : t.kind === "MORNING" ? "Morning 6:30 AM" : "Due"}</div>
+              <div style={{ fontWeight: 800, marginTop: 2 }}>{t.title}</div>
+              <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 3 }}>{t.message}</div>
+              {t.reminderId && (
+                <div className="card-actions" style={{ borderTop: "none", paddingTop: 8 }}>
+                  <button className="btn btn-wa" onClick={() => void patchReminder(t.reminderId!, "done")}>Yes, Done</button>
+                  <button className="btn" onClick={() => void patchReminder(t.reminderId!, "snooze_1h")}>Not Yet (+1h)</button>
+                  <button className="btn btn-danger-ghost" onClick={() => void removeReminder(t.reminderId!)}>Remove</button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Add reminder modal */}
+      {addOpen && (
+        <div className="modal-backdrop" onClick={() => setAddOpen(false)}>
+          <form className="modal" onClick={(e) => e.stopPropagation()} onSubmit={(e) => void saveReminder(e)}>
+            <h2 style={{ marginBottom: 14 }}>Set Reminder</h2>
+            <div className="field"><label>Title</label><input required value={title} onChange={(e) => setTitle(e.target.value)} /></div>
+            <div className="field">
+              <label>Task Type</label>
+              <select value={category} onChange={(e) => setCategory(e.target.value as TaskCategory | "AUTO")}>
+                <option value="AUTO">Auto-detect</option>
+                <option value="ASSESSMENT">Assessment</option>
+                <option value="INTERVIEW">Interview</option>
+                <option value="PAYMENT">Payment</option>
+                <option value="MEETING">Meeting</option>
+                <option value="IMPORTANT_WORK">Important Work</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Priority</label>
+              <select value={priority} onChange={(e) => setPriority(e.target.value as Priority)}>
+                <option value="HIGH">HIGH</option>
+                <option value="MEDIUM">MEDIUM</option>
+                <option value="LOW">LOW</option>
+              </select>
+            </div>
+            <div className="field"><label>Sender / Source</label><input value={sender} onChange={(e) => setSender(e.target.value)} /></div>
+            <div className="field"><label>Deadline</label><input type="datetime-local" required value={when} onChange={(e) => setWhen(e.target.value)} /></div>
+            <div className="field"><label>Note</label><textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} /></div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setAddOpen(false)}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Save &amp; Schedule</button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

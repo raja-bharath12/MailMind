@@ -1,0 +1,242 @@
+import type { Priority, TaskCategory } from "./types";
+
+const STRONG_KEYWORDS = [
+  "urgent", "deadline", "last date", "due date", "due by", "submit", "submission",
+  "interview", "exam", "viva", "payment", "invoice", "emi", "renewal",
+  "expires", "expiring", "overdue", "hall ticket", "fee reminder", "bill due"
+];
+
+const WEAK_KEYWORDS = [
+  "due", "meeting", "register", "registration", "appointment",
+  "reminder", "schedule", "confirm", "delivery", "assignment", "notice"
+];
+
+const MONTH_INDEX: Record<string, number> = {
+  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
+  may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7,
+  sep: 8, sept: 8, september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+};
+
+const WEEKDAY_INDEX: Record<string, number> = {
+  sunday: 0, sun: 0, monday: 1, mon: 1, tuesday: 2, tue: 2,
+  wednesday: 3, wed: 3, thursday: 4, thu: 4, friday: 5, fri: 5, saturday: 6, sat: 6
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export function classifyTaskCategory(title: string, body: string): TaskCategory {
+  const text = `${title} ${body}`.toLowerCase();
+  if (/interview|hr round|screening|placement drive|viva/.test(text)) return "INTERVIEW";
+  if (/assessment|quiz|exam|test|assignment|lab|hall ticket|submit/.test(text)) return "ASSESSMENT";
+  if (/fee|payment|invoice|emi|bill|renewal|tuition|overdue/.test(text)) return "PAYMENT";
+  if (/meeting|appointment|demo|session|webinar|standup/.test(text)) return "MEETING";
+  return "IMPORTANT_WORK";
+}
+
+export function categoryLabel(category: TaskCategory): string {
+  switch (category) {
+    case "ASSESSMENT": return "Assessment";
+    case "INTERVIEW": return "Interview";
+    case "PAYMENT": return "Payment";
+    case "MEETING": return "Meeting";
+    default: return "Important Work";
+  }
+}
+
+export function buildMorningMessage(category: TaskCategory, title: string, dueLabel: string): string {
+  return `Good morning! Today's ${categoryLabel(category)}: "${title}" is due ${dueLabel}.`;
+}
+
+export function buildFollowupQuestion(category: TaskCategory, title: string): string {
+  if (category === "ASSESSMENT") return `Did you complete the assessment: "${title}"?`;
+  if (category === "INTERVIEW") return `Did you complete your interview: "${title}"?`;
+  if (category === "PAYMENT") return `Did you finish the payment: "${title}"?`;
+  if (category === "MEETING") return `Did you attend the meeting: "${title}"?`;
+  return `Have you completed this important task: "${title}"?`;
+}
+
+export function scoreKeywords(subject: string, body: string): number {
+  const combined = `${subject} ${body}`.toLowerCase();
+  if (STRONG_KEYWORDS.some((k) => combined.includes(k))) return 25;
+  if (WEAK_KEYWORDS.some((k) => combined.includes(k))) return 10;
+  return 0;
+}
+
+export function computePriority(
+  deadlineMillis: number,
+  nowMillis: number,
+  senderScore: number,
+  keywordScore: number
+): { score: number; priority: Priority } {
+  const remaining = deadlineMillis - nowMillis;
+  const deadlineScore = remaining <= DAY_MS ? 50 : remaining <= 3 * DAY_MS ? 35 : remaining <= 7 * DAY_MS ? 20 : 5;
+  const total = Math.max(0, deadlineScore + Math.min(25, Math.max(0, senderScore)) + Math.min(25, Math.max(0, keywordScore)));
+  const priority: Priority = total >= 70 ? "HIGH" : total >= 40 ? "MEDIUM" : "LOW";
+  return { score: total, priority };
+}
+
+function parseTimeHint(sentence: string): { hour: number; minute: number; inferred: boolean } {
+  const m = sentence.match(/\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b/i);
+  if (m) {
+    let hour = Number(m[1]);
+    const minute = m[2] ? Number(m[2]) : 0;
+    const ampm = m[3].toLowerCase();
+    if (ampm === "pm" && hour < 12) hour += 12;
+    if (ampm === "am" && hour === 12) hour = 0;
+    return { hour, minute, inferred: false };
+  }
+  const m24 = sentence.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+  if (m24) {
+    return { hour: Number(m24[1]), minute: Number(m24[2]), inferred: false };
+  }
+  return { hour: 17, minute: 0, inferred: true };
+}
+
+function parseDateInSentence(sentence: string, anchorMillis: number): { deadlineMillis: number; isUnsure: boolean } | null {
+  const lower = sentence.toLowerCase();
+  const anchor = new Date(anchorMillis);
+  const { hour, minute, inferred } = parseTimeHint(sentence);
+
+  if (/\btoday\b/.test(lower)) {
+    const d = new Date(anchor);
+    d.setHours(hour, minute, 0, 0);
+    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+  }
+  if (/\btomorrow\b/.test(lower)) {
+    const d = new Date(anchor);
+    d.setDate(d.getDate() + 1);
+    d.setHours(hour, minute, 0, 0);
+    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+  }
+
+  const nextDay = lower.match(/\bnext\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/);
+  if (nextDay) {
+    const targetDow = WEEKDAY_INDEX[nextDay[1]];
+    const d = new Date(anchor);
+    let diff = (targetDow - d.getDay() + 7) % 7;
+    if (diff === 0) diff = 7;
+    d.setDate(d.getDate() + diff);
+    d.setHours(hour, minute, 0, 0);
+    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+  }
+
+  // ISO yyyy-mm-dd
+  const iso = sentence.match(/\b(20\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])\b/);
+  if (iso) {
+    const d = new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), hour, minute, 0, 0);
+    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+  }
+
+  // DD/MM(/YYYY) — flag ambiguous when both parts <= 12 and unequal.
+  const slash = sentence.match(/\b(0?[1-9]|[12]\d|3[01])\/(0?[1-9]|1[0-2])(?:\/(\d{2,4}))?\b/);
+  if (slash) {
+    const first = Number(slash[1]);
+    const second = Number(slash[2]);
+    const yearRaw = slash[3] ? Number(slash[3]) : anchor.getFullYear();
+    const year = yearRaw < 100 ? 2000 + yearRaw : yearRaw;
+    const d = new Date(year, second - 1, first, hour, minute, 0, 0);
+    if (!slash[3] && d.getTime() < anchorMillis - 7 * DAY_MS) {
+      d.setFullYear(d.getFullYear() + 1);
+    }
+    const ambiguous = first <= 12 && second <= 12 && first !== second;
+    return { deadlineMillis: d.getTime(), isUnsure: ambiguous || inferred };
+  }
+
+  // Month name + day (e.g. "Dec 28" or "28 December 2026")
+  const md = lower.match(/\b(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)\s+(\d{1,2})(?:,?\s+(20\d{2}))?\b/);
+  if (md) {
+    const month = MONTH_INDEX[md[1]];
+    const day = Number(md[2]);
+    const year = md[3] ? Number(md[3]) : anchor.getFullYear();
+    const d = new Date(year, month, day, hour, minute, 0, 0);
+    if (!md[3] && d.getTime() < anchorMillis - 7 * DAY_MS) {
+      d.setFullYear(d.getFullYear() + 1);
+    }
+    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+  }
+
+  return null;
+}
+
+export function extractDeadline(
+  subject: string,
+  body: string,
+  referenceMillis: number
+): { deadlineMillis: number; sourceSentence: string; isUnsure: boolean } | null {
+  const anchor = referenceMillis > 0 ? referenceMillis : Date.now();
+  const candidates = [subject, ...body.split(/(?<=[.!?\n])\s+/)];
+  let fallback: { deadlineMillis: number; sourceSentence: string; isUnsure: boolean } | null = null;
+
+  for (const raw of candidates) {
+    const sentence = raw.replace(/\s+/g, " ").trim();
+    if (sentence.length < 4) continue;
+    const parsed = parseDateInSentence(sentence, anchor);
+    if (!parsed) continue;
+    const delta = parsed.deadlineMillis - anchor;
+    if (delta < -14 * DAY_MS || delta > 365 * DAY_MS) continue;
+    const trimmed = sentence.length > 180 ? `${sentence.slice(0, 179).trim()}…` : sentence;
+    if (scoreKeywords(sentence, "") > 0) {
+      return { deadlineMillis: parsed.deadlineMillis, sourceSentence: trimmed, isUnsure: parsed.isUnsure };
+    }
+    if (!fallback) {
+      fallback = { deadlineMillis: parsed.deadlineMillis, sourceSentence: trimmed, isUnsure: parsed.isUnsure };
+    }
+  }
+  return fallback;
+}
+
+export function looksLikeOtp(text: string): boolean {
+  if (/\b(otp|verification code|one[- ]time password|security code)\b/i.test(text)) {
+    return true;
+  }
+  return /\b\d{4,8}\b/.test(text) && /\b(code|pin|verify|login)\b/i.test(text);
+}
+
+export function analyzeEmailMessage(input: {
+  externalId: string;
+  sender: string;
+  subject: string;
+  body: string;
+  receivedAtMillis: number;
+  labels: string[];
+}) {
+  const keywordScore = scoreKeywords(input.subject, input.body);
+  const extracted = extractDeadline(input.subject, input.body, input.receivedAtMillis);
+  const importantOrStarred = input.labels.includes("IMPORTANT") || input.labels.includes("STARRED");
+  if (!extracted || (keywordScore === 0 && !importantOrStarred)) {
+    return null;
+  }
+  const lowerSender = input.sender.toLowerCase();
+  const senderScore = importantOrStarred || /\.edu|\.ac\.|bank|accounts|placement|exam/.test(lowerSender) ? 25 : 10;
+  const { score, priority } = computePriority(extracted.deadlineMillis, Date.now(), senderScore, keywordScore);
+  const cleanTitle = input.subject.replace(/^(re|fwd):\s*/i, "").trim().slice(0, 80) || extracted.sourceSentence.slice(0, 80);
+
+  return {
+    externalId: input.externalId,
+    title: cleanTitle,
+    taskCategory: classifyTaskCategory(input.subject, input.body),
+    sender: extractSenderDisplay(input.sender),
+    subject: input.subject,
+    sourceSentence: extracted.sourceSentence,
+    deadlineMillis: extracted.deadlineMillis,
+    priority,
+    score,
+    isUnsure: extracted.isUnsure,
+    sourceDeleted: input.labels.includes("TRASH")
+  };
+}
+
+export function extractSenderDisplay(rawFrom: string): string {
+  const trimmed = rawFrom.trim();
+  const lt = trimmed.indexOf("<");
+  if (lt > 0) {
+    return trimmed.slice(0, lt).replace(/^"|"$/g, "").trim() || trimmed;
+  }
+  return trimmed;
+}
+
+export function computeMorning630Millis(deadlineMillis: number): number {
+  const d = new Date(deadlineMillis);
+  d.setHours(6, 30, 0, 0);
+  return d.getTime();
+}
