@@ -3,8 +3,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { NotificationDTO, Priority, ReminderDTO, SessionUser, TaskCategory } from "@/lib/types";
 
-type ReminderBucket = "today" | "week" | "later" | "overdue" | "done";
-type TabKey = ReminderBucket | "notifications" | "mail";
+type CategoryTab = "work" | "billing" | "other";
+type ExtraTab = "overdue" | "later" | "done" | "notifications" | "mail";
+type TabKey = CategoryTab | ExtraTab;
+
+interface AccountInfo {
+  id: number;
+  email: string;
+  display_name: string;
+  enabled: boolean;
+  needs_reconnect: boolean;
+  last_sync_millis: string | number;
+}
 
 interface MailMessageItem {
   externalId: string;
@@ -23,25 +33,6 @@ interface MailAccountOption {
   displayName: string;
 }
 
-const DISPLAY_LABELS = new Set([
-  "INBOX", "IMPORTANT", "STARRED", "SENT", "UNREAD",
-  "CATEGORY_PERSONAL", "CATEGORY_UPDATES", "CATEGORY_PROMOTIONS",
-  "CATEGORY_SOCIAL", "CATEGORY_FORUMS", "TRASH", "SPAM"
-]);
-
-function formatGmailLabel(label: string): string {
-  return label.replace("CATEGORY_", "").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-interface AccountInfo {
-  id: number;
-  email: string;
-  display_name: string;
-  enabled: boolean;
-  needs_reconnect: boolean;
-  last_sync_millis: string | number;
-}
-
 interface WorkDoneResponse {
   range: "day" | "month" | "year";
   value: string;
@@ -50,17 +41,26 @@ interface WorkDoneResponse {
   pending: number;
   overdue: number;
   pct: number;
+  allCompletedTotal: number;
   buckets: Array<{ label: string; completed: number; pending: number; overdue: number }>;
-  tasks: Array<{ id: number; title: string; taskCategory: string; status: string; deadlineMillis: number }>;
+  tasks: Array<{ id: number; title: string; taskCategory: string; status: string; deadlineMillis: number; completedAtMillis?: number }>;
 }
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const CAT_LABELS: Record<string, string> = {
   ASSESSMENT: "Assessment",
   INTERVIEW: "Interview",
-  PAYMENT: "Payment",
+  PAYMENT: "Billing",
   MEETING: "Meeting",
   IMPORTANT_WORK: "Important Work"
 };
+
+const DISPLAY_LABELS = new Set([
+  "INBOX", "IMPORTANT", "STARRED", "SENT", "UNREAD",
+  "CATEGORY_PERSONAL", "CATEGORY_UPDATES", "CATEGORY_PROMOTIONS",
+  "CATEGORY_SOCIAL", "CATEGORY_FORUMS", "TRASH", "SPAM"
+]);
 
 const GMAIL_API_LIBRARY_URL =
   "https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=mailmind-518404";
@@ -89,27 +89,71 @@ function getGmailUrl(sourceType: string, sourceId: string, externalId: string): 
   return `https://mail.google.com/mail/${authParam}#all/${encodeURIComponent(cleanId)}`;
 }
 
+function formatGmailLabel(label: string): string {
+  return label.replace("CATEGORY_", "").toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 function toYmd(ms: number): string {
   const d = new Date(ms);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function startOfDayMillis(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
 }
 
 function fmtDT(ms: number): string {
   return new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-function bucketOf(r: ReminderDTO, now: number): ReminderBucket {
-  if (r.status === "DONE") return "done";
-  if (r.deadlineMillis < now) return "overdue";
-  const endToday = new Date(now);
-  endToday.setHours(23, 59, 59, 999);
-  if (r.deadlineMillis <= endToday.getTime()) return "today";
-  if (r.deadlineMillis <= now + 7 * 86400000) return "week";
-  return "later";
+function fmtTime(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function fmtDayHeading(ymd: string, now: number): string {
+  const todayYmd = toYmd(now);
+  const tomorrowYmd = toYmd(startOfDayMillis(now) + DAY_MS);
+  const [y, m, d] = ymd.split("-").map(Number);
+  const label = new Date(y, m - 1, d).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  if (ymd === todayYmd) return `Today · ${label}`;
+  if (ymd === tomorrowYmd) return `Tomorrow · ${label}`;
+  return label;
+}
+
+function categoryGroupOf(r: ReminderDTO): CategoryTab {
+  const text = `${r.title} ${r.subject} ${r.sourceSentence}`.toLowerCase();
+  if (
+    r.taskCategory === "PAYMENT" ||
+    /\b(bill|billing|invoice|payment|fee|emi|renewal|subscription|receipt|rent|recharge|statement|premium|electricity|insurance|auto-debit|membership)\b/.test(text)
+  ) {
+    return "billing";
+  }
+  if (
+    r.taskCategory === "ASSESSMENT" ||
+    r.taskCategory === "INTERVIEW" ||
+    r.taskCategory === "MEETING" ||
+    /\b(job|intern|hiring|work|project|client|office|task|deadline|submit|report|college|placement|exam|assignment|hackathon|offer|hr|resume|coding|meeting|workshop|webinar)\b/.test(text)
+  ) {
+    return "work";
+  }
+  return "other";
+}
+
+function isInOneWeekWindow(deadlineMillis: number, now: number): boolean {
+  const start = startOfDayMillis(now);
+  const end = start + 7 * DAY_MS;
+  return deadlineMillis >= start && deadlineMillis < end;
+}
+
+function userInitialOf(user: SessionUser): string {
+  const source = (user.displayName || user.email || "U").trim();
+  return source ? source[0].toUpperCase() : "U";
 }
 
 export default function MailMindClient({ user }: { user: SessionUser }) {
-  const [tab, setTab] = useState<TabKey>("today");
+  const [tab, setTab] = useState<TabKey>("work");
   const [reminders, setReminders] = useState<ReminderDTO[]>([]);
   const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
   const [toasts, setToasts] = useState<NotificationDTO[]>([]);
@@ -122,7 +166,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
   const [pendingFocusId, setPendingFocusId] = useState<number | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [chartRange, setChartRange] = useState<"day" | "month" | "year">("day");
   const [chartValue, setChartValue] = useState(toYmd(Date.now()));
   const [workDone, setWorkDone] = useState<WorkDoneResponse | null>(null);
@@ -130,6 +174,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [dark, setDark] = useState(false);
   const autoSyncedRef = useRef(false);
   const stopSyncRef = useRef(false);
+  const avatarWrapRef = useRef<HTMLDivElement | null>(null);
 
   // Live All Mail state (never persists full email bodies in DB)
   const [mailItems, setMailItems] = useState<MailMessageItem[]>([]);
@@ -172,7 +217,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }, []);
 
   const loadWorkDone = useCallback(async (range: "day" | "month" | "year", value: string) => {
-    const res = await fetch(`/api/work-done?range=${range}&value=${encodeURIComponent(value)}`, { cache: "no-store" });
+    const tzOffset = new Date().getTimezoneOffset();
+    const res = await fetch(
+      `/api/work-done?range=${range}&value=${encodeURIComponent(value)}&tzOffset=${tzOffset}`,
+      { cache: "no-store" }
+    );
     if (res.ok) {
       setWorkDone((await res.json()) as WorkDoneResponse);
     }
@@ -290,7 +339,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     let batches = 0;
     const MAX_BATCHES = 40;
 
-    setStatusMsg("Scanning all emails in Gmail for deadlines…");
+    setStatusMsg("Analyzing Gmail for deadlines…");
     try {
       while (hasMore && batches < MAX_BATCHES && !stopSyncRef.current) {
         batches++;
@@ -336,12 +385,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         setLastSyncedAt(Date.now());
         setStatusMsg(
           hasMore
-            ? `Scanning Gmail… ${totalScanned} emails checked · ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"} found`
+            ? `Analyzing Gmail… ${totalScanned} checked · ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"}`
             : totalAdded > 0
-              ? `Scanned ${totalScanned} emails across Gmail · added ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"}`
+              ? `Analyzed ${totalScanned} emails · added ${totalAdded} deadline${totalAdded === 1 ? "" : "s"}`
               : totalMatched > 0
-                ? `Scanned ${totalScanned} emails across Gmail · ${totalMatched} deadline${totalMatched === 1 ? "" : "s"} up to date`
-                : `Scanned ${totalScanned} emails across Gmail · no deadline dates found`
+                ? `Analyzed ${totalScanned} emails · schedule is up to date`
+                : `Analyzed ${totalScanned} emails · no deadlines found`
         );
         if ((d.added ?? 0) > 0 || batches === 1) {
           await loadAll();
@@ -351,7 +400,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       if (hasMore) {
         setSyncResume({ accountIndex, pageToken });
         setStatusMsg(
-          `Paused after ${totalScanned} emails (${totalAdded} new). Click Continue sync to scan the rest of Gmail.`
+          `Paused after ${totalScanned} emails (${totalAdded} new). Click Continue sync to analyze the rest.`
         );
       } else {
         setSyncResume(null);
@@ -393,7 +442,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     void loadAll();
     void checkAlerts();
 
-    // Auto-sync once on first sign-in (or when account has never synced yet).
     if (!autoSyncedRef.current) {
       autoSyncedRef.current = true;
       void (async () => {
@@ -426,10 +474,30 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }, [loadAll, checkAlerts, syncGmail]);
 
   useEffect(() => {
+    if (!userMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (avatarWrapRef.current && !avatarWrapRef.current.contains(e.target as Node)) {
+        setUserMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [userMenuOpen]);
+
+  useEffect(() => {
     if (!pendingFocusId || reminders.length === 0) return;
     const match = reminders.find((r) => r.id === pendingFocusId);
     if (!match) return;
-    setTab(bucketOf(match, Date.now()));
+    const nowMs = Date.now();
+    const targetTab: TabKey =
+      match.status === "DONE"
+        ? "done"
+        : isInOneWeekWindow(match.deadlineMillis, nowMs)
+          ? categoryGroupOf(match)
+          : match.deadlineMillis < startOfDayMillis(nowMs)
+            ? "overdue"
+            : "later";
+    setTab(targetTab);
     setHighlightedId(match.id);
     setPendingFocusId(null);
     setTimeout(() => {
@@ -457,21 +525,24 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }, [dark]);
 
   async function patchReminder(id: number, action: "done" | "snooze_1h" | "reopen") {
-    await fetch(`/api/reminders/${id}`, {
+    const res = await fetch(`/api/reminders/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action })
     });
+    if (!res.ok) return;
     setToasts((prev) => prev.filter((t) => t.reminderId !== id));
     await loadAll();
-    if (drawerOpen) await loadWorkDone(chartRange, chartValue);
+    // Keep Work Done chart always synced in real time when Done / Reopen is clicked.
+    await loadWorkDone(chartRange, chartValue);
   }
 
   async function removeReminder(id: number) {
-    await fetch(`/api/reminders/${id}`, { method: "DELETE" });
+    const res = await fetch(`/api/reminders/${id}`, { method: "DELETE" });
+    if (!res.ok) return;
     setToasts((prev) => prev.filter((t) => t.reminderId !== id));
     await loadAll();
-    if (drawerOpen) await loadWorkDone(chartRange, chartValue);
+    await loadWorkDone(chartRange, chartValue);
   }
 
   async function markAllRead() {
@@ -507,6 +578,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     setSender("");
     setNote("");
     await loadAll();
+    await loadWorkDone(chartRange, chartValue);
   }
 
   async function signOut() {
@@ -528,33 +600,118 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }
 
   const now = Date.now();
-  const counts = { today: 0, week: 0, later: 0, overdue: 0, done: 0 };
-  reminders.forEach((r) => { counts[bucketOf(r, now)]++; });
+  const weekStart = startOfDayMillis(now);
+  const weekEnd = weekStart + 7 * DAY_MS;
+  const weekRangeLabel = `${new Date(weekStart).toLocaleDateString([], { month: "short", day: "numeric" })} – ${new Date(weekEnd - DAY_MS).toLocaleDateString([], { month: "short", day: "numeric" })}`;
+
+  const activeReminders = reminders.filter((r) => r.status === "ACTIVE");
+  const weekActiveReminders = activeReminders.filter((r) => r.deadlineMillis >= weekStart && r.deadlineMillis < weekEnd);
+
+  const counts = {
+    work: weekActiveReminders.filter((r) => categoryGroupOf(r) === "work").length,
+    billing: weekActiveReminders.filter((r) => categoryGroupOf(r) === "billing").length,
+    other: weekActiveReminders.filter((r) => categoryGroupOf(r) === "other").length,
+    overdue: activeReminders.filter((r) => r.deadlineMillis < weekStart).length,
+    later: activeReminders.filter((r) => r.deadlineMillis >= weekEnd).length,
+    done: reminders.filter((r) => r.status === "DONE").length
+  };
   const unreadCount = notifications.filter((n) => !n.isRead).length;
+
   const tabTitle: Record<TabKey, string> = {
-    today: "Today",
-    week: "This week",
-    later: "Later",
+    work: "Work",
+    billing: "Billing",
+    other: "Other",
     overdue: "Overdue",
+    later: "Later",
     notifications: "Notifications",
     done: "Completed",
     mail: "All Mail"
   };
 
-  const visibleReminders = reminders.filter((r) => bucketOf(r, now) === tab);
   const reminderById = new Map(reminders.map((r) => [r.id, r]));
-  const firstNonEmptyBucket: ReminderBucket | null =
-    counts.today > 0
-      ? "today"
-      : counts.week > 0
-        ? "week"
-        : counts.overdue > 0
-          ? "overdue"
-          : counts.later > 0
-            ? "later"
-            : null;
+  const isCategoryTab = tab === "work" || tab === "billing" || tab === "other";
+
+  const visibleReminders = (
+    isCategoryTab
+      ? weekActiveReminders.filter((r) => categoryGroupOf(r) === tab)
+      : tab === "overdue"
+        ? activeReminders.filter((r) => r.deadlineMillis < weekStart)
+        : tab === "later"
+          ? activeReminders.filter((r) => r.deadlineMillis >= weekEnd)
+          : tab === "done"
+            ? reminders.filter((r) => r.status === "DONE")
+            : []
+  ).sort((a, b) => a.deadlineMillis - b.deadlineMillis);
+
+  // Group 1-week schedule chronologically by day for clear day + time planning.
+  const groupedByDay: Array<{ ymd: string; items: ReminderDTO[] }> = [];
+  if (isCategoryTab && visibleReminders.length > 0) {
+    const map = new Map<string, ReminderDTO[]>();
+    for (const r of visibleReminders) {
+      const ymd = toYmd(r.deadlineMillis);
+      const list = map.get(ymd) ?? [];
+      list.push(r);
+      map.set(ymd, list);
+    }
+    for (const [ymd, items] of map.entries()) {
+      groupedByDay.push({ ymd, items });
+    }
+  }
+
+  const alternateBucket: { tab: TabKey; label: string; count: number } | null =
+    counts.work > 0 && tab !== "work"
+      ? { tab: "work", label: "Work", count: counts.work }
+      : counts.billing > 0 && tab !== "billing"
+        ? { tab: "billing", label: "Billing", count: counts.billing }
+        : counts.other > 0 && tab !== "other"
+          ? { tab: "other", label: "Other", count: counts.other }
+          : counts.overdue > 0 && tab !== "overdue"
+            ? { tab: "overdue", label: "Overdue", count: counts.overdue }
+            : counts.later > 0 && tab !== "later"
+              ? { tab: "later", label: "Later", count: counts.later }
+              : null;
+
   const activeToast = toasts[0] ?? null;
   const extraToastCount = Math.max(0, toasts.length - 1);
+  const initial = userInitialOf(user);
+
+  function renderReminderCard(r: ReminderDTO) {
+    const mailUrl = getGmailUrl(r.sourceType, r.sourceId, r.externalId);
+    return (
+      <div
+        key={r.id}
+        id={`reminder-${r.id}`}
+        className={`rem-card prio-${r.priority} ${highlightedId === r.id ? "highlighted" : ""}`}
+      >
+        <div className="tags">
+          <span className={`tag ${r.priority}`}>{r.priority}</span>
+          <span className="time-chip">{isCategoryTab ? fmtTime(r.deadlineMillis) : fmtDT(r.deadlineMillis)}</span>
+          <span className="tag cat">{CAT_LABELS[r.taskCategory] ?? "Important Work"}</span>
+          <span className="tag src">{r.sourceType}</span>
+        </div>
+        <div className="rem-title">{r.title}</div>
+        <div className="rem-meta">
+          <span>Due: <strong>{fmtDT(r.deadlineMillis)}</strong></span>
+          <span>From: {r.sender || r.sourceId}</span>
+        </div>
+        {r.sourceSentence && <div className="quote">&ldquo;{r.sourceSentence}&rdquo;</div>}
+        <div className="card-actions">
+          {r.status === "DONE" ? (
+            <button className="btn" onClick={() => void patchReminder(r.id, "reopen")}>Reopen</button>
+          ) : (
+            <>
+              <button className="btn btn-wa" onClick={() => void patchReminder(r.id, "done")}>Done</button>
+              <button className="btn" onClick={() => void patchReminder(r.id, "snooze_1h")}>Snooze 1h</button>
+            </>
+          )}
+          {mailUrl && (
+            <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+          )}
+          <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(r.id)}>Remove</button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="app">
@@ -562,22 +719,30 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         <div className="brand">MailMind</div>
         <button className="add-cta" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
 
-        <div className="nav-label">Schedule</div>
-        {(["today", "week", "later", "overdue"] as ReminderBucket[]).map((k) => (
+        <div className="nav-label">This Week</div>
+        {(["work", "billing", "other"] as CategoryTab[]).map((k) => (
           <button key={k} className={`nav-btn ${tab === k ? "active" : ""}`} onClick={() => setTab(k)}>
             {tabTitle[k]} <span className="nav-badge">{counts[k]}</span>
           </button>
         ))}
-        <button className={`nav-btn ${tab === "mail" ? "active" : ""}`} onClick={() => setTab("mail")}>
-          All Mail
-        </button>
 
-        <div className="nav-label">Alerts &amp; Progress</div>
+        <div className="nav-label">Alerts &amp; Mail</div>
         <button className={`nav-btn ${tab === "notifications" ? "active" : ""}`} onClick={() => setTab("notifications")}>
           Notifications {unreadCount > 0 && <span className="nav-badge red">{unreadCount}</span>}
         </button>
         <button className="nav-btn" onClick={() => setDrawerOpen(true)}>
-          Work Done Chart
+          Work Done Chart <span className="nav-badge green">{counts.done}</span>
+        </button>
+        <button className={`nav-btn ${tab === "mail" ? "active" : ""}`} onClick={() => setTab("mail")}>
+          All Mail
+        </button>
+
+        <div className="nav-label">Archive</div>
+        <button className={`nav-btn ${tab === "overdue" ? "active" : ""}`} onClick={() => setTab("overdue")}>
+          Overdue <span className="nav-badge">{counts.overdue}</span>
+        </button>
+        <button className={`nav-btn ${tab === "later" ? "active" : ""}`} onClick={() => setTab("later")}>
+          Later <span className="nav-badge">{counts.later}</span>
         </button>
         <button className={`nav-btn ${tab === "done" ? "active" : ""}`} onClick={() => setTab("done")}>
           Completed <span className="nav-badge">{counts.done}</span>
@@ -593,23 +758,85 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         <button className="nav-btn" onClick={() => setDark((d) => !d)}>
           {dark ? "Light mode" : "Dark mode"}
         </button>
-        <button className="nav-btn" onClick={() => void signOut()}>Sign out ({user.displayName || user.email})</button>
+        <button className="nav-btn" onClick={() => void signOut()}>Sign out</button>
         <button className="nav-btn" style={{ color: "var(--high-fg)" }} onClick={() => void deleteAccount()}>Delete account &amp; data</button>
       </aside>
 
       <div className="main">
-        {/* Minimal header: clean page title only */}
+        {/* Clean top bar: page title + user initial button replacing More */}
         <header className="topbar">
           <div className="page-title">{tabTitle[tab]}</div>
+          <div className="avatar-wrap" ref={avatarWrapRef}>
+            <button
+              type="button"
+              className="avatar-btn"
+              aria-label={`Account menu for ${user.displayName || user.email}`}
+              aria-expanded={userMenuOpen}
+              onClick={() => setUserMenuOpen((o) => !o)}
+            >
+              {initial}
+            </button>
+            {userMenuOpen && (
+              <div className="user-menu" role="menu">
+                <div className="user-menu-head">
+                  <strong>{user.displayName || "Account"}</strong>
+                  <span>{user.email}</span>
+                </div>
+                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setAddOpen(true); }}>
+                  <span>+ Set Reminder</span>
+                </button>
+                <button className="menu-item" disabled={syncing} onClick={() => { setUserMenuOpen(false); void syncGmail(); }}>
+                  <span>{syncing ? "Syncing Gmail…" : "Sync Gmail"}</span>
+                </button>
+                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("mail"); }}>
+                  <span>All Mail</span>
+                </button>
+                <div className="menu-sep" />
+                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("overdue"); }}>
+                  <span>Overdue</span><span>{counts.overdue}</span>
+                </button>
+                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("later"); }}>
+                  <span>Later (beyond 7 days)</span><span>{counts.later}</span>
+                </button>
+                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("done"); }}>
+                  <span>Completed</span><span>{counts.done}</span>
+                </button>
+                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setDrawerOpen(true); }}>
+                  <span>Work Done Chart</span>
+                </button>
+                <div className="menu-sep" />
+                <button className="menu-item" onClick={() => { if ("Notification" in window) void Notification.requestPermission(); setUserMenuOpen(false); }}>
+                  <span>Enable alerts</span>
+                </button>
+                <button className="menu-item" onClick={() => { setDark((d) => !d); setUserMenuOpen(false); }}>
+                  <span>{dark ? "Light mode" : "Dark mode"}</span>
+                </button>
+                <div className="menu-sep" />
+                <button className="menu-item danger" onClick={() => void signOut()}>
+                  <span>Sign out</span>
+                </button>
+                <button className="menu-item danger" onClick={() => { setUserMenuOpen(false); void deleteAccount(); }}>
+                  <span>Delete account &amp; data</span>
+                </button>
+              </div>
+            )}
+          </div>
         </header>
 
         <div className="container">
           <div className="stats-grid">
-            <div className="stat-card" onClick={() => setTab("today")}><div className="stat-k">Due Today</div><div className="stat-v">{counts.today}</div></div>
-            <div className="stat-card" onClick={() => setTab("week")}><div className="stat-k">This Week</div><div className="stat-v">{counts.week}</div></div>
-            <div className="stat-card" onClick={() => setTab("notifications")}><div className="stat-k">Unread Alerts</div><div className="stat-v red">{unreadCount}</div></div>
+            <div className="stat-card" onClick={() => setTab("work")}><div className="stat-k">Work (7d)</div><div className="stat-v">{counts.work}</div></div>
+            <div className="stat-card" onClick={() => setTab("billing")}><div className="stat-k">Billing (7d)</div><div className="stat-v">{counts.billing}</div></div>
+            <div className="stat-card" onClick={() => setTab("other")}><div className="stat-k">Other (7d)</div><div className="stat-v">{counts.other}</div></div>
             <div className="stat-card" onClick={() => setDrawerOpen(true)}><div className="stat-k">Work Done</div><div className="stat-v green">{counts.done}</div></div>
           </div>
+
+          {isCategoryTab && (
+            <div className="week-subtitle">
+              <span>This week&apos;s schedule · {weekRangeLabel}</span>
+              <span>All mail analyzed · showing 7-day plan</span>
+            </div>
+          )}
 
           {syncError && (
             <div className="sync-banner error" role="alert">
@@ -644,7 +871,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   <button className="btn btn-primary" onClick={() => void syncGmail(syncResume)}>Continue sync</button>
                 )}
                 {!syncing && (
-                  <button className="btn" onClick={() => void syncGmail()}>Sync all again</button>
+                  <button className="btn" onClick={() => void syncGmail()}>Sync again</button>
                 )}
               </div>
             </div>
@@ -802,141 +1029,94 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                     const linked = n.reminderId ? reminderById.get(n.reminderId) : undefined;
                     const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
                     return (
-                    <div
-                      key={n.id}
-                      className={`rem-card prio-${n.kind === "FOLLOWUP" ? "HIGH" : "LOW"} ${n.isRead ? "" : "unread"}`}
-                      onClick={() => { if (n.reminderId) setPendingFocusId(n.reminderId); }}
-                      style={{ cursor: n.reminderId ? "pointer" : "default" }}
-                    >
-                      <div className="tags">
-                        <span className="tag cat">{n.kind === "FOLLOWUP" ? "Completion Check" : n.kind === "MORNING" ? "Morning 6:30 AM" : "Due Alert"}</span>
-                        <span className="tag src">{n.sender || n.sourceType}</span>
+                      <div
+                        key={n.id}
+                        className={`rem-card prio-${n.kind === "FOLLOWUP" ? "HIGH" : "LOW"} ${n.isRead ? "" : "unread"}`}
+                        onClick={() => { if (n.reminderId) setPendingFocusId(n.reminderId); }}
+                        style={{ cursor: n.reminderId ? "pointer" : "default" }}
+                      >
+                        <div className="tags">
+                          <span className="tag cat">{n.kind === "FOLLOWUP" ? "Completion Check" : n.kind === "MORNING" ? "Morning 6:30 AM" : "Due Alert"}</span>
+                          <span className="tag src">{n.sender || n.sourceType}</span>
+                        </div>
+                        <div className="rem-title">{n.title}</div>
+                        <div className="rem-meta"><span>{n.message}</span></div>
+                        <div className="card-actions" onClick={(e) => e.stopPropagation()}>
+                          {n.reminderId && (
+                            <>
+                              <button className="btn btn-wa" onClick={() => void patchReminder(n.reminderId!, "done")}>Yes, Done</button>
+                              <button className="btn" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>Snooze 1h</button>
+                              {mailUrl && (
+                                <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+                              )}
+                              <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(n.reminderId!)}>Remove</button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                      <div className="rem-title">{n.title}</div>
-                      <div className="rem-meta"><span>{n.message}</span></div>
-                      <div className="card-actions" onClick={(e) => e.stopPropagation()}>
-                        {n.reminderId && (
-                          <>
-                            <button className="btn btn-wa" onClick={() => void patchReminder(n.reminderId!, "done")}>Yes, Done</button>
-                            <button className="btn" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>Snooze 1h</button>
-                            {mailUrl && (
-                              <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
-                            )}
-                            <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(n.reminderId!)}>Remove</button>
-                          </>
-                        )}
-                      </div>
-                    </div>
                     );
                   })
                 )}
               </div>
             </>
+          ) : visibleReminders.length === 0 ? (
+            <div className="empty">
+              <h3>
+                {syncing
+                  ? "Analyzing your Gmail…"
+                  : isCategoryTab
+                    ? `No ${tabTitle[tab].toLowerCase()} deadlines this week`
+                    : `Nothing in ${tabTitle[tab]}`}
+              </h3>
+              <p>
+                {syncing
+                  ? "Scanning all your emails to build a clean 1-week schedule."
+                  : isCategoryTab
+                    ? `Showing only ${weekRangeLabel} so your schedule stays manageable.${alternateBucket ? ` You have ${alternateBucket.count} item${alternateBucket.count === 1 ? "" : "s"} in ${alternateBucket.label}.` : ""}`
+                    : lastSyncedAt > 0
+                      ? `Last synced ${fmtDT(lastSyncedAt)}.`
+                      : "Sync your Gmail account or add a reminder manually."}
+              </p>
+              <div className="empty-actions">
+                {alternateBucket && (
+                  <button className="btn btn-primary" onClick={() => setTab(alternateBucket.tab)}>
+                    View {alternateBucket.label} ({alternateBucket.count})
+                  </button>
+                )}
+                <button className={`btn ${alternateBucket ? "" : "btn-primary"}`} onClick={() => void syncGmail()} disabled={syncing}>
+                  {syncing ? "Syncing…" : "Sync Gmail"}
+                </button>
+                <button className="btn" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
+              </div>
+            </div>
+          ) : isCategoryTab ? (
+            groupedByDay.map((group) => (
+              <section key={group.ymd} className="day-group">
+                <div className="day-group-head">
+                  <div>{fmtDayHeading(group.ymd, now)}</div>
+                  <span>{group.items.length} item{group.items.length === 1 ? "" : "s"}</span>
+                </div>
+                <div className="cards-grid">
+                  {group.items.map(renderReminderCard)}
+                </div>
+              </section>
+            ))
           ) : (
             <div className="cards-grid">
-              {visibleReminders.length === 0 ? (
-                <div className="empty">
-                  <h3>{syncing ? "Checking your Gmail…" : firstNonEmptyBucket && firstNonEmptyBucket !== tab ? `Nothing in ${tabTitle[tab]}` : "You\u2019re all caught up"}</h3>
-                  <p>
-                    {syncing
-                      ? "Scanning your recent emails for upcoming deadlines."
-                      : firstNonEmptyBucket && firstNonEmptyBucket !== tab
-                        ? `You have ${counts[firstNonEmptyBucket]} item${counts[firstNonEmptyBucket] === 1 ? "" : "s"} in ${tabTitle[firstNonEmptyBucket]}${lastSyncedAt > 0 ? ` · last synced ${fmtDT(lastSyncedAt)}` : ""}.`
-                        : lastSyncedAt > 0
-                          ? `Last synced ${fmtDT(lastSyncedAt)}. Check Overdue, Later, or add a reminder.`
-                          : "Sync your Gmail account or add a reminder manually."}
-                  </p>
-                  <div className="empty-actions">
-                    {firstNonEmptyBucket && firstNonEmptyBucket !== tab && (
-                      <button className="btn btn-primary" onClick={() => setTab(firstNonEmptyBucket)}>
-                        View {tabTitle[firstNonEmptyBucket]} ({counts[firstNonEmptyBucket]})
-                      </button>
-                    )}
-                    <button className={`btn ${firstNonEmptyBucket && firstNonEmptyBucket !== tab ? "" : "btn-primary"}`} onClick={() => void syncGmail()} disabled={syncing}>
-                      {syncing ? "Syncing…" : "Sync Gmail"}
-                    </button>
-                    <button className="btn" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
-                  </div>
-                </div>
-              ) : (
-                visibleReminders.map((r) => {
-                  const mailUrl = getGmailUrl(r.sourceType, r.sourceId, r.externalId);
-                  return (
-                  <div
-                    key={r.id}
-                    id={`reminder-${r.id}`}
-                    className={`rem-card prio-${r.priority} ${highlightedId === r.id ? "highlighted" : ""}`}
-                  >
-                    <div className="tags">
-                      <span className={`tag ${r.priority}`}>{r.priority}</span>
-                      <span className="tag cat">{CAT_LABELS[r.taskCategory] ?? "Important Work"}</span>
-                      <span className="tag src">{r.sourceType}</span>
-                    </div>
-                    <div className="rem-title">{r.title}</div>
-                    <div className="rem-meta">
-                      <span>Due: <strong>{fmtDT(r.deadlineMillis)}</strong></span>
-                      <span>From: {r.sender || r.sourceId}</span>
-                    </div>
-                    {r.sourceSentence && <div className="quote">&ldquo;{r.sourceSentence}&rdquo;</div>}
-                    <div className="card-actions">
-                      {r.status === "DONE" ? (
-                        <button className="btn" onClick={() => void patchReminder(r.id, "reopen")}>Reopen</button>
-                      ) : (
-                        <>
-                          <button className="btn btn-wa" onClick={() => void patchReminder(r.id, "done")}>Done</button>
-                          <button className="btn" onClick={() => void patchReminder(r.id, "snooze_1h")}>Snooze 1h</button>
-                        </>
-                      )}
-                      {mailUrl && (
-                        <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
-                      )}
-                      <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(r.id)}>Remove</button>
-                    </div>
-                  </div>
-                  );
-                })
-              )}
+              {visibleReminders.map(renderReminderCard)}
             </div>
           )}
         </div>
       </div>
 
-      {/* Mobile bottom nav */}
+      {/* Mobile bottom nav: Work | Billing | Other | Alerts | Chart (More removed) */}
       <nav className="bottom-nav">
-        <button className={`bnav-btn ${tab === "today" ? "active" : ""}`} onClick={() => setTab("today")}>Today</button>
-        <button className={`bnav-btn ${tab === "week" ? "active" : ""}`} onClick={() => setTab("week")}>Week</button>
+        <button className={`bnav-btn ${tab === "work" ? "active" : ""}`} onClick={() => setTab("work")}>Work</button>
+        <button className={`bnav-btn ${tab === "billing" ? "active" : ""}`} onClick={() => setTab("billing")}>Billing</button>
+        <button className={`bnav-btn ${tab === "other" ? "active" : ""}`} onClick={() => setTab("other")}>Other</button>
         <button className={`bnav-btn ${tab === "notifications" ? "active" : ""}`} onClick={() => setTab("notifications")}>Alerts{unreadCount ? ` (${unreadCount})` : ""}</button>
         <button className="bnav-btn" onClick={() => setDrawerOpen(true)}>Chart</button>
-        <button className={`bnav-btn ${moreOpen ? "active" : ""}`} onClick={() => setMoreOpen(true)}>More</button>
       </nav>
-
-      {/* Mobile More sheet */}
-      {moreOpen && (
-        <div className="sheet-backdrop" onClick={() => setMoreOpen(false)}>
-          <div className="sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="sheet-head">
-              <div>
-                <strong>{user.displayName || "Account"}</strong>
-                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{user.email}</div>
-              </div>
-              <button className="btn" onClick={() => setMoreOpen(false)}>Close</button>
-            </div>
-            <div className="sheet-grid">
-              <button className="btn btn-primary" onClick={() => { setMoreOpen(false); setAddOpen(true); }}>+ Set Reminder</button>
-              <button className="btn" onClick={() => { setMoreOpen(false); void syncGmail(); }} disabled={syncing}>{syncing ? "Syncing…" : "Sync Gmail"}</button>
-              <button className="btn" onClick={() => { setTab("mail"); setMoreOpen(false); }}>All Mail</button>
-              <button className="btn" onClick={() => { setTab("later"); setMoreOpen(false); }}>Later ({counts.later})</button>
-              <button className="btn" onClick={() => { setTab("overdue"); setMoreOpen(false); }}>Overdue ({counts.overdue})</button>
-              <button className="btn" onClick={() => { setTab("done"); setMoreOpen(false); }}>Completed ({counts.done})</button>
-              <button className="btn" onClick={() => { setDrawerOpen(true); setMoreOpen(false); }}>Work Done Chart</button>
-              <button className="btn" onClick={() => { if ("Notification" in window) void Notification.requestPermission(); setMoreOpen(false); }}>Enable alerts</button>
-              <button className="btn" onClick={() => setDark((d) => !d)}>{dark ? "Light mode" : "Dark mode"}</button>
-            </div>
-            <button className="btn btn-danger-ghost" style={{ width: "100%", marginTop: 10 }} onClick={() => void signOut()}>Sign out</button>
-            <button className="btn btn-danger-ghost" style={{ width: "100%", marginTop: 6 }} onClick={() => { setMoreOpen(false); void deleteAccount(); }}>Delete account &amp; data</button>
-          </div>
-        </div>
-      )}
 
       {/* Slide-out Work Done drawer */}
       {drawerOpen && (
@@ -944,7 +1124,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} />
           <aside className="drawer">
             <div className="drawer-head">
-              <div><strong>Work Done</strong></div>
+              <div>
+                <strong>Work Done</strong>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  Total completed: {workDone?.allCompletedTotal ?? counts.done}
+                </div>
+              </div>
               <button className="btn" onClick={() => setDrawerOpen(false)}>Close</button>
             </div>
             <div className="drawer-body">
@@ -985,7 +1170,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                       {(() => {
                         const maxV = Math.max(1, ...workDone.buckets.map((b) => b.completed + b.pending + b.overdue));
                         const slot = 344 / Math.max(1, workDone.buckets.length);
-                        const bw = Math.min(26, slot * 0.56);
+                        const bw = Math.min(34, slot * 0.56);
                         return workDone.buckets.map((b, i) => {
                           const x = 8 + i * slot + (slot - bw) / 2;
                           let y = 126;
@@ -1003,23 +1188,40 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                                 y -= h;
                                 return <rect key={pi} x={x} y={y} width={bw} height={h} rx="3" fill={col} />;
                               })}
-                              <text x={x + bw / 2} y="143" textAnchor="middle" fontSize="10" fill="var(--text-muted)">{b.label}</text>
+                              <text x={x + bw / 2} y="143" textAnchor="middle" fontSize="11" fill="var(--text-muted)">{b.label}</text>
                             </g>
                           );
                         });
                       })()}
                     </svg>
-                  </div>
-                  {workDone.tasks.map((t) => (
-                    <div key={t.id} className="drawer-task">
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontWeight: 650, fontSize: 13.5, textDecoration: t.status === "DONE" ? "line-through" : "none" }}>{t.title}</div>
-                        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{CAT_LABELS[t.taskCategory] ?? "Task"} · {fmtDT(t.deadlineMillis)}</div>
-                      </div>
-                      {t.status !== "DONE" && <button className="btn btn-primary" onClick={() => void patchReminder(t.id, "done")}>Done</button>}
-                      <button className="btn btn-danger-ghost" onClick={() => void removeReminder(t.id)}>Remove</button>
+                    <div className="chart-legend">
+                      <span><i className="legend-dot" style={{ background: "var(--low)" }} />Completed ({workDone.completed})</span>
+                      <span><i className="legend-dot" style={{ background: "var(--primary)" }} />Pending ({workDone.pending})</span>
+                      <span><i className="legend-dot" style={{ background: "var(--high)" }} />Overdue ({workDone.overdue})</span>
                     </div>
-                  ))}
+                  </div>
+                  {workDone.tasks.length === 0 ? (
+                    <div style={{ fontSize: 13, color: "var(--text-muted)", textAlign: "center", padding: "12px 0" }}>
+                      No tasks recorded for this period yet. Mark any task Done to see it tracked here.
+                    </div>
+                  ) : (
+                    workDone.tasks.map((t) => (
+                      <div key={t.id} className="drawer-task">
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontWeight: 650, fontSize: 13.5, textDecoration: t.status === "DONE" ? "line-through" : "none" }}>{t.title}</div>
+                          <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            {CAT_LABELS[t.taskCategory] ?? "Task"} · {t.status === "DONE" && t.completedAtMillis ? `Done ${fmtDT(t.completedAtMillis)}` : fmtDT(t.deadlineMillis)}
+                          </div>
+                        </div>
+                        {t.status !== "DONE" ? (
+                          <button className="btn btn-wa btn-sm" onClick={() => void patchReminder(t.id, "done")}>Done</button>
+                        ) : (
+                          <button className="btn btn-sm" onClick={() => void patchReminder(t.id, "reopen")}>Undo</button>
+                        )}
+                        <button className="btn btn-danger-ghost btn-sm" onClick={() => void removeReminder(t.id)}>Remove</button>
+                      </div>
+                    ))
+                  )}
                 </>
               )}
             </div>
@@ -1027,7 +1229,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         </>
       )}
 
-      {/* Single compact, dismissible heads-up toast + summary count (never buries the dashboard) */}
+      {/* Single compact, dismissible heads-up toast + summary count */}
       {activeToast && (() => {
         const linked = activeToast.reminderId ? reminderById.get(activeToast.reminderId) : undefined;
         const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
@@ -1113,11 +1315,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               <label>Task Type</label>
               <select value={category} onChange={(e) => setCategory(e.target.value as TaskCategory | "AUTO")}>
                 <option value="AUTO">Auto-detect</option>
-                <option value="ASSESSMENT">Assessment</option>
-                <option value="INTERVIEW">Interview</option>
-                <option value="PAYMENT">Payment</option>
-                <option value="MEETING">Meeting</option>
-                <option value="IMPORTANT_WORK">Important Work</option>
+                <option value="ASSESSMENT">Work · Assessment</option>
+                <option value="INTERVIEW">Work · Interview</option>
+                <option value="MEETING">Work · Meeting</option>
+                <option value="PAYMENT">Billing · Payment / Renewal</option>
+                <option value="IMPORTANT_WORK">Other · Important Task</option>
               </select>
             </div>
             <div className="field">
