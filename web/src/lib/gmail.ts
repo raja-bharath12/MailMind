@@ -12,6 +12,7 @@ interface GmailPayload {
 
 interface GmailMessage {
   id: string;
+  threadId?: string;
   labelIds?: string[];
   snippet?: string;
   internalDate?: string;
@@ -48,6 +49,38 @@ export async function refreshGoogleAccessToken(refreshToken: string): Promise<st
   return data.access_token;
 }
 
+async function classifyGmail403(res: Response): Promise<string> {
+  try {
+    const data = (await res.json()) as {
+      error?: {
+        status?: string;
+        errors?: Array<{ reason?: string }>;
+        details?: Array<{ reason?: string }>;
+      };
+    };
+    const reasons = new Set<string>();
+    if (data.error?.status) reasons.add(data.error.status);
+    for (const e of data.error?.errors ?? []) {
+      if (e.reason) reasons.add(e.reason);
+    }
+    for (const d of data.error?.details ?? []) {
+      if (d.reason) reasons.add(d.reason);
+    }
+    if (reasons.has("accessNotConfigured") || reasons.has("SERVICE_DISABLED")) {
+      return "GMAIL_HTTP_403_API_DISABLED";
+    }
+    if (reasons.has("insufficientPermissions") || reasons.has("ACCESS_TOKEN_SCOPE_INSUFFICIENT")) {
+      return "GMAIL_HTTP_403_SCOPE_MISSING";
+    }
+    if (reasons.has("rateLimitExceeded") || reasons.has("userRateLimitExceeded") || reasons.has("dailyLimitExceeded")) {
+      return "GMAIL_HTTP_429";
+    }
+  } catch {
+    // Ignore non-JSON error body; fall through to generic 403 marker.
+  }
+  return "GMAIL_HTTP_403";
+}
+
 async function gmailFetchWithBackoff<T>(url: string, accessToken: string): Promise<T> {
   let delayMs = 500;
   for (let attempt = 0; attempt <= 3; attempt++) {
@@ -64,6 +97,9 @@ async function gmailFetchWithBackoff<T>(url: string, accessToken: string): Promi
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       delayMs *= 2;
       continue;
+    }
+    if (res.status === 403) {
+      throw new Error(await classifyGmail403(res));
     }
     throw new Error(`GMAIL_HTTP_${res.status}`);
   }
@@ -135,8 +171,10 @@ export async function fetchRecentGmailMessages(accessToken: string, maxResults =
         const html = plain ? "" : findPart(msg.payload, "text/html");
         const body = plain || (html ? stripHtml(html) : (msg.snippet ?? ""));
         const internalDate = Number(msg.internalDate ?? "0");
+        // Use threadId so Gmail web deep links (#all/<threadId>) open the exact conversation reliably.
+        const externalId = (msg.threadId || msg.id).trim();
         return {
-          externalId: msg.id,
+          externalId,
           sender: headerVal("From"),
           subject: headerVal("Subject"),
           body,

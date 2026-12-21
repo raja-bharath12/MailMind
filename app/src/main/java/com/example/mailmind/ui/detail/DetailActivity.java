@@ -24,6 +24,7 @@ import com.example.mailmind.databinding.ActivityDetailBinding;
 import com.example.mailmind.ui.edit.EditReminderActivity;
 import com.example.mailmind.util.Constants;
 import com.example.mailmind.util.DateUtils;
+import com.example.mailmind.util.GmailLinkHelper;
 import com.google.android.material.snackbar.Snackbar;
 
 public class DetailActivity extends AppCompatActivity {
@@ -31,6 +32,7 @@ public class DetailActivity extends AppCompatActivity {
     private ActivityDetailBinding binding;
     private MailRepository repository;
     private long reminderId;
+    private ReminderItem currentItem;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -63,6 +65,11 @@ public class DetailActivity extends AppCompatActivity {
             repository.snoozeOneHour(reminderId);
             Snackbar.make(binding.detailRoot, R.string.snackbar_snoozed, Snackbar.LENGTH_SHORT).show();
         });
+        binding.goToMailButton.setOnClickListener(v -> {
+            if (!GmailLinkHelper.openInGmail(this, currentItem)) {
+                Snackbar.make(binding.detailRoot, R.string.error_open_mail, Snackbar.LENGTH_SHORT).show();
+            }
+        });
         binding.editButton.setOnClickListener(v -> {
             Intent intent = new Intent(this, EditReminderActivity.class)
                     .putExtra(Constants.EXTRA_REMINDER_ID, reminderId);
@@ -88,10 +95,13 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void renderItem(ReminderItem item) {
+        currentItem = item;
         if (item == null) {
             binding.titleText.setText(R.string.detail_not_found);
+            binding.goToMailButton.setVisibility(View.GONE);
             return;
         }
+        binding.goToMailButton.setVisibility(GmailLinkHelper.canOpenInMail(item) ? View.VISIBLE : View.GONE);
         long now = System.currentTimeMillis();
         binding.titleText.setText(item.title);
         binding.deadlineText.setText(

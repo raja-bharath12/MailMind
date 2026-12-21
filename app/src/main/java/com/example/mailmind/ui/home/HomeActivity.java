@@ -41,6 +41,7 @@ import com.example.mailmind.ui.home.WorkDoneChartView.BarBucket;
 import com.example.mailmind.ui.login.LoginActivity;
 import com.example.mailmind.util.Constants;
 import com.example.mailmind.util.DateUtils;
+import com.example.mailmind.util.GmailLinkHelper;
 import com.google.android.material.badge.BadgeDrawable;
 import com.google.android.material.snackbar.Snackbar;
 import com.google.android.material.tabs.TabLayout;
@@ -208,6 +209,13 @@ public class HomeActivity extends AppCompatActivity {
             @Override
             public void onRemoveClick(@NonNull ReminderItem item) {
                 confirmRemove(item.id);
+            }
+
+            @Override
+            public void onGoToMailClick(@NonNull ReminderItem item) {
+                if (!GmailLinkHelper.openInGmail(HomeActivity.this, item)) {
+                    Snackbar.make(binding.homeRoot, R.string.error_open_mail, Snackbar.LENGTH_SHORT).show();
+                }
             }
         });
 

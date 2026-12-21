@@ -51,7 +51,9 @@
     <string name="action_yes_completed">Yes, Done</string>
     <string name="action_snooze_1h">Snooze 1h</string>
     <string name="action_remove">Remove</string>
+    <string name="action_go_to_mail">Go to Mail</string>
     <string name="action_edit">Edit</string>
+    <string name="error_open_mail">Could not open Gmail on this device.</string>
     <string name="action_save_schedule">Save &amp; Schedule</string>
     <string name="action_undo">Undo</string>
     <string name="action_important">Important</string>

@@ -35,8 +35,16 @@ const CAT_LABELS: Record<string, string> = {
   IMPORTANT_WORK: "Important Work"
 };
 
+const GMAIL_API_LIBRARY_URL =
+  "https://console.cloud.google.com/apis/library/gmail.googleapis.com?project=mailmind-518404";
+
 const SYNC_ERROR_COPY: Record<string, string> = {
-  gmail_api_forbidden: "Gmail API access was denied. Confirm Gmail API is enabled and grant read-only permission.",
+  gmail_api_disabled:
+    "Gmail API is not enabled in Google Cloud yet. Click Enable Gmail API, turn it on, wait 30 seconds, then tap Retry.",
+  gmail_scope_missing:
+    "Read-only Gmail permission was not granted. Click Reconnect, tap Continue on Google's screen, and check the Gmail access box.",
+  gmail_api_forbidden:
+    "Gmail API access was denied. Enable the Gmail API in Google Cloud or click Reconnect and allow read-only Gmail access.",
   missing_refresh_token: "Reconnect your Google account so MailMind can read your recent emails.",
   token_refresh_failed: "Your Google session expired. Please reconnect your account.",
   token_expired: "Your Google access expired. Please reconnect your account.",
@@ -44,6 +52,15 @@ const SYNC_ERROR_COPY: Record<string, string> = {
   no_connected_account: "No Google account is connected yet. Please sign in again.",
   sync_failed: "Could not sync Gmail right now. Please try again."
 };
+
+function getGmailUrl(sourceType: string, sourceId: string, externalId: string): string | null {
+  if (sourceType !== "EMAIL") return null;
+  const cleanId = externalId.trim();
+  if (!/^[a-zA-Z0-9_-]{6,64}$/.test(cleanId)) return null;
+  const email = sourceId.trim();
+  const authParam = email && email.includes("@") ? `?authuser=${encodeURIComponent(email)}` : "";
+  return `https://mail.google.com/mail/${authParam}#all/${encodeURIComponent(cleanId)}`;
+}
 
 function toYmd(ms: number): string {
   const d = new Date(ms);
@@ -72,8 +89,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [syncing, setSyncing] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncErrorCode, setSyncErrorCode] = useState<string | null>(null);
   const [needsReconnect, setNeedsReconnect] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState(0);
+  const [highlightedId, setHighlightedId] = useState<number | null>(null);
+  const [pendingFocusId, setPendingFocusId] = useState<number | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [chartRange, setChartRange] = useState<"day" | "month" | "year">("day");
@@ -125,7 +145,33 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       setToasts((prev) => [...data.triggered, ...prev].slice(0, 4));
       setNotifications((prev) => [...data.triggered, ...prev]);
       if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
-        data.triggered.forEach((n) => new Notification(`MailMind · ${n.title}`, { body: n.message }));
+        for (const n of data.triggered) {
+          const titleText = `MailMind · ${n.title}`;
+          const opts = {
+            body: n.message,
+            tag: `mailmind-${n.id}`,
+            data: { reminderId: n.reminderId }
+          };
+          if ("serviceWorker" in navigator) {
+            navigator.serviceWorker.ready
+              .then((reg) => reg.showNotification(titleText, opts))
+              .catch(() => {
+                const fallback = new Notification(titleText, { body: n.message });
+                fallback.onclick = () => {
+                  window.focus();
+                  if (n.reminderId) setPendingFocusId(n.reminderId);
+                  fallback.close();
+                };
+              });
+          } else {
+            const notif = new Notification(titleText, { body: n.message });
+            notif.onclick = () => {
+              window.focus();
+              if (n.reminderId) setPendingFocusId(n.reminderId);
+              notif.close();
+            };
+          }
+        }
       }
     }
   }, []);
@@ -133,6 +179,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const syncGmail = useCallback(async () => {
     setSyncing(true);
     setSyncError(null);
+    setSyncErrorCode(null);
     setStatusMsg("Checking your recent emails for deadlines…");
     try {
       const res = await fetch("/api/sync", { method: "POST" });
@@ -148,6 +195,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         const added = d.added ?? 0;
         const matched = d.matched ?? added;
         setNeedsReconnect(false);
+        setSyncErrorCode(null);
         setLastSyncedAt(Date.now());
         setStatusMsg(
           added > 0
@@ -160,13 +208,20 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         await checkAlerts();
       } else {
         const code = d.errorCode ?? "sync_failed";
+        setSyncErrorCode(code);
         setSyncError(SYNC_ERROR_COPY[code] ?? SYNC_ERROR_COPY.sync_failed);
-        if (code === "missing_refresh_token" || code === "token_refresh_failed" || code === "token_expired") {
+        if (
+          code === "missing_refresh_token" ||
+          code === "token_refresh_failed" ||
+          code === "token_expired" ||
+          code === "gmail_scope_missing"
+        ) {
           setNeedsReconnect(true);
         }
         setStatusMsg("");
       }
     } catch {
+      setSyncErrorCode("sync_failed");
       setSyncError(SYNC_ERROR_COPY.sync_failed);
       setStatusMsg("");
     } finally {
@@ -178,6 +233,25 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => undefined);
     }
+    const urlParams = new URLSearchParams(window.location.search);
+    const paramId = Number(urlParams.get("reminderId") ?? "0");
+    if (Number.isInteger(paramId) && paramId > 0) {
+      setPendingFocusId(paramId);
+      urlParams.delete("reminderId");
+      const next = urlParams.toString();
+      window.history.replaceState({}, "", next ? `${window.location.pathname}?${next}` : window.location.pathname);
+    }
+
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as { type?: string; reminderId?: number | null } | null;
+      if (msg?.type === "OPEN_REMINDER" && msg.reminderId && msg.reminderId > 0) {
+        setPendingFocusId(msg.reminderId);
+      }
+    };
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+    }
+
     void loadAll();
     void checkAlerts();
 
@@ -205,8 +279,27 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     }
 
     const timer = setInterval(() => void checkAlerts(), 30000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", onSwMessage);
+      }
+    };
   }, [loadAll, checkAlerts, syncGmail]);
+
+  useEffect(() => {
+    if (!pendingFocusId || reminders.length === 0) return;
+    const match = reminders.find((r) => r.id === pendingFocusId);
+    if (!match) return;
+    setTab(bucketOf(match, Date.now()));
+    setHighlightedId(match.id);
+    setPendingFocusId(null);
+    setTimeout(() => {
+      document.getElementById(`reminder-${match.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 60);
+    const clearTimer = setTimeout(() => setHighlightedId((cur) => (cur === match.id ? null : cur)), 6000);
+    return () => clearTimeout(clearTimer);
+  }, [pendingFocusId, reminders]);
 
   useEffect(() => {
     if (drawerOpen) {
@@ -304,6 +397,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   };
 
   const visibleReminders = reminders.filter((r) => bucketOf(r, now) === tab);
+  const reminderById = new Map(reminders.map((r) => [r.id, r]));
 
   return (
     <div className="app">
@@ -360,11 +454,22 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           {syncError && (
             <div className="sync-banner error" role="alert">
               <span>{syncError}</span>
-              {needsReconnect ? (
-                <a className="btn btn-primary" href="/api/auth/google">Reconnect</a>
-              ) : (
+              <div className="sync-banner-actions">
+                {(syncErrorCode === "gmail_api_disabled" || syncErrorCode === "gmail_api_forbidden") && (
+                  <a
+                    className="btn btn-primary"
+                    href={GMAIL_API_LIBRARY_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Enable Gmail API
+                  </a>
+                )}
+                {(needsReconnect || syncErrorCode === "gmail_api_forbidden" || syncErrorCode === "gmail_scope_missing") && (
+                  <a className="btn btn-primary" href="/api/auth/google">Reconnect</a>
+                )}
                 <button className="btn" onClick={() => void syncGmail()} disabled={syncing}>Retry</button>
-              )}
+              </div>
             </div>
           )}
 
@@ -397,25 +502,37 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                     </div>
                   </div>
                 ) : (
-                  notifications.map((n) => (
-                    <div key={n.id} className={`rem-card prio-${n.kind === "FOLLOWUP" ? "HIGH" : "LOW"} ${n.isRead ? "" : "unread"}`}>
+                  notifications.map((n) => {
+                    const linked = n.reminderId ? reminderById.get(n.reminderId) : undefined;
+                    const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
+                    return (
+                    <div
+                      key={n.id}
+                      className={`rem-card prio-${n.kind === "FOLLOWUP" ? "HIGH" : "LOW"} ${n.isRead ? "" : "unread"}`}
+                      onClick={() => { if (n.reminderId) setPendingFocusId(n.reminderId); }}
+                      style={{ cursor: n.reminderId ? "pointer" : "default" }}
+                    >
                       <div className="tags">
                         <span className="tag cat">{n.kind === "FOLLOWUP" ? "Completion Check" : n.kind === "MORNING" ? "Morning 6:30 AM" : "Due Alert"}</span>
                         <span className="tag src">{n.sender || n.sourceType}</span>
                       </div>
                       <div className="rem-title">{n.title}</div>
                       <div className="rem-meta"><span>{n.message}</span></div>
-                      <div className="card-actions">
+                      <div className="card-actions" onClick={(e) => e.stopPropagation()}>
                         {n.reminderId && (
                           <>
                             <button className="btn btn-wa" onClick={() => void patchReminder(n.reminderId!, "done")}>Yes, Done</button>
                             <button className="btn" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>Snooze 1h</button>
+                            {mailUrl && (
+                              <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+                            )}
                             <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(n.reminderId!)}>Remove</button>
                           </>
                         )}
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </>
@@ -439,8 +556,14 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   </div>
                 </div>
               ) : (
-                visibleReminders.map((r) => (
-                  <div key={r.id} className={`rem-card prio-${r.priority}`}>
+                visibleReminders.map((r) => {
+                  const mailUrl = getGmailUrl(r.sourceType, r.sourceId, r.externalId);
+                  return (
+                  <div
+                    key={r.id}
+                    id={`reminder-${r.id}`}
+                    className={`rem-card prio-${r.priority} ${highlightedId === r.id ? "highlighted" : ""}`}
+                  >
                     <div className="tags">
                       <span className={`tag ${r.priority}`}>{r.priority}</span>
                       <span className="tag cat">{CAT_LABELS[r.taskCategory] ?? "Important Work"}</span>
@@ -461,10 +584,14 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           <button className="btn" onClick={() => void patchReminder(r.id, "snooze_1h")}>Snooze 1h</button>
                         </>
                       )}
+                      {mailUrl && (
+                        <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+                      )}
                       <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(r.id)}>Remove</button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           )}
@@ -599,20 +726,32 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       {/* WhatsApp-style alert toasts */}
       {toasts.length > 0 && (
         <div className="wa-stack">
-          {toasts.map((t) => (
-            <div key={t.id} className="wa-toast">
+          {toasts.map((t) => {
+            const linked = t.reminderId ? reminderById.get(t.reminderId) : undefined;
+            const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
+            return (
+            <div
+              key={t.id}
+              className="wa-toast"
+              onClick={() => { if (t.reminderId) setPendingFocusId(t.reminderId); }}
+              style={{ cursor: t.reminderId ? "pointer" : "default" }}
+            >
               <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--wa-green)" }}>MailMind · {t.kind === "FOLLOWUP" ? "Completed?" : t.kind === "MORNING" ? "Morning 6:30 AM" : "Due"}</div>
               <div style={{ fontWeight: 800, marginTop: 2 }}>{t.title}</div>
               <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 3 }}>{t.message}</div>
               {t.reminderId && (
-                <div className="card-actions" style={{ borderTop: "none", paddingTop: 8 }}>
+                <div className="card-actions" style={{ borderTop: "none", paddingTop: 8 }} onClick={(e) => e.stopPropagation()}>
                   <button className="btn btn-wa" onClick={() => void patchReminder(t.reminderId!, "done")}>Yes, Done</button>
                   <button className="btn" onClick={() => void patchReminder(t.reminderId!, "snooze_1h")}>Not Yet (+1h)</button>
+                  {mailUrl && (
+                    <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+                  )}
                   <button className="btn btn-danger-ghost" onClick={() => void removeReminder(t.reminderId!)}>Remove</button>
                 </div>
               )}
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

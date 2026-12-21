@@ -73,8 +73,12 @@ public final class MessageParser {
         }
 
         String body = includeBody ? extractBodyText(message) : "";
+        // Prefer threadId so Gmail web deep links (#all/<threadId>) open the exact thread reliably.
+        String externalId = (message.threadId != null && !message.threadId.trim().isEmpty())
+                ? message.threadId.trim()
+                : message.id;
         return new RawMessage(
-                message.id,
+                externalId,
                 sender,
                 subject,
                 body,

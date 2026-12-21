@@ -18,6 +18,7 @@ import com.example.mailmind.analysis.TaskTypeClassifier;
 import com.example.mailmind.data.db.ReminderItem;
 import com.example.mailmind.databinding.ItemReminderCardBinding;
 import com.example.mailmind.util.DateUtils;
+import com.example.mailmind.util.GmailLinkHelper;
 
 public class ReminderAdapter extends ListAdapter<ReminderItem, ReminderAdapter.ReminderViewHolder> {
 
@@ -29,6 +30,8 @@ public class ReminderAdapter extends ListAdapter<ReminderItem, ReminderAdapter.R
         void onSnoozeClick(@NonNull ReminderItem item);
 
         void onRemoveClick(@NonNull ReminderItem item);
+
+        void onGoToMailClick(@NonNull ReminderItem item);
     }
 
     private static final DiffUtil.ItemCallback<ReminderItem> DIFF_CALLBACK =
@@ -121,6 +124,8 @@ public class ReminderAdapter extends ListAdapter<ReminderItem, ReminderAdapter.R
             binding.doneButton.setOnClickListener(v -> listener.onDoneClick(item));
             binding.snoozeButton.setOnClickListener(v -> listener.onSnoozeClick(item));
             binding.removeButton.setOnClickListener(v -> listener.onRemoveClick(item));
+            binding.goToMailButton.setVisibility(GmailLinkHelper.canOpenInMail(item) ? View.VISIBLE : View.GONE);
+            binding.goToMailButton.setOnClickListener(v -> listener.onGoToMailClick(item));
             itemView.setContentDescription(
                     item.priority.name() + " priority, " + TaskTypeClassifier.displayLabel(item.taskCategory)
                             + ", " + item.title + ", due " + deadlineText

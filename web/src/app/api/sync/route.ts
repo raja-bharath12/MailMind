@@ -10,6 +10,8 @@ import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 
 function classifyError(error: unknown): string {
   const msg = error instanceof Error ? error.message : "";
+  if (msg.includes("GMAIL_HTTP_403_API_DISABLED")) return "gmail_api_disabled";
+  if (msg.includes("GMAIL_HTTP_403_SCOPE_MISSING")) return "gmail_scope_missing";
   if (msg.includes("GMAIL_HTTP_403")) return "gmail_api_forbidden";
   if (msg.includes("GMAIL_HTTP_401")) return "token_expired";
   if (msg.includes("GMAIL_HTTP_429")) return "rate_limited";
