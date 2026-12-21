@@ -105,7 +105,8 @@ async function classifyGmail403(res: Response): Promise<string> {
 
 async function gmailFetchWithBackoff<T>(url: string, accessToken: string): Promise<T> {
   let delayMs = 1000;
-  for (let attempt = 0; attempt <= 4; attempt++) {
+  // Keep server retries brief so the client countdown loop handles longer cooldowns cleanly without timing out.
+  for (let attempt = 0; attempt <= 2; attempt++) {
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${accessToken}` },
       cache: "no-store"
@@ -115,18 +116,17 @@ async function gmailFetchWithBackoff<T>(url: string, accessToken: string): Promi
     }
     if (res.status === 403) {
       const code = await classifyGmail403(res);
-      // Google often signals per-user/minute quota exhaustion with HTTP 403 rateLimitExceeded.
-      if (code === "GMAIL_HTTP_429" && attempt < 4) {
-        const waitMs = Math.min(delayMs + Math.floor(Math.random() * 400), 10000);
+      if (code === "GMAIL_HTTP_429" && attempt < 2) {
+        const waitMs = Math.min(delayMs + Math.floor(Math.random() * 300), 4000);
         await new Promise((resolve) => setTimeout(resolve, waitMs));
         delayMs *= 2;
         continue;
       }
       throw new Error(code);
     }
-    if ((res.status === 429 || res.status === 503 || res.status === 502) && attempt < 4) {
+    if ((res.status === 429 || res.status === 503 || res.status === 502) && attempt < 2) {
       const retryAfter = Number(res.headers.get("retry-after") ?? "0");
-      const waitMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 10000) : Math.min(delayMs + Math.floor(Math.random() * 400), 10000);
+      const waitMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 4000) : Math.min(delayMs + Math.floor(Math.random() * 300), 4000);
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       delayMs *= 2;
       continue;
@@ -230,11 +230,11 @@ export async function fetchGmailPage(
   const refs = (list.messages ?? []).filter((r) => Boolean(r.id));
   const messages: FetchedGmailMessage[] = [];
   // Keep concurrency gentle to stay comfortably under Gmail's 250 quota units/sec per user.
-  const BATCH_SIZE = format === "metadata" ? 5 : 3;
+  const BATCH_SIZE = format === "metadata" ? 5 : 2;
 
   for (let i = 0; i < refs.length; i += BATCH_SIZE) {
     if (i > 0) {
-      await new Promise((resolve) => setTimeout(resolve, format === "metadata" ? 100 : 180));
+      await new Promise((resolve) => setTimeout(resolve, format === "metadata" ? 120 : 300));
     }
     const slice = refs.slice(i, i + BATCH_SIZE);
     const batch = await Promise.all(

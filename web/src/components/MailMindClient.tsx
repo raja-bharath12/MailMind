@@ -184,6 +184,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
   const [toasts, setToasts] = useState<NotificationDTO[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<{ scanned: number; estimated: number; added: number } | null>(null);
   const [statusMsg, setStatusMsg] = useState("");
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncErrorCode, setSyncErrorCode] = useState<string | null>(null);
@@ -200,6 +201,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [dark, setDark] = useState(false);
   const autoSyncedRef = useRef(false);
   const stopSyncRef = useRef(false);
+  const syncRunningRef = useRef(false);
   const avatarWrapRef = useRef<HTMLDivElement | null>(null);
 
   // Live All Mail state (never persists full email bodies in DB)
@@ -351,6 +353,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   );
 
   const syncGmail = useCallback(async (resume?: { accountIndex: number; pageToken: string | null }) => {
+    if (syncRunningRef.current) return;
+    syncRunningRef.current = true;
     stopSyncRef.current = false;
     setSyncing(true);
     setSyncError(null);
@@ -359,54 +363,104 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     let totalScanned = 0;
     let totalMatched = 0;
     let totalAdded = 0;
+    let estimatedTotal = 0;
     let accountIndex = resume?.accountIndex ?? 0;
     let pageToken: string | null = resume?.pageToken ?? null;
     let hasMore = true;
     let batches = 0;
-    const MAX_BATCHES = 10;
+    let consecutiveRetries = 0;
+    const MAX_CONSECUTIVE_RETRIES = 5;
 
-    setStatusMsg("Analyzing Gmail for deadlines…");
-    try {
-      while (hasMore && batches < MAX_BATCHES && !stopSyncRef.current) {
-        if (batches > 0) {
-          await new Promise((resolve) => setTimeout(resolve, 650));
+    const sleepWithCancel = async (ms: number, onTick?: (secondsLeft: number) => void) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end && !stopSyncRef.current) {
+        if (onTick) {
+          onTick(Math.max(1, Math.ceil((end - Date.now()) / 1000)));
         }
-        batches++;
-        const res = await fetch("/api/sync", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ accountIndex, pageToken, pageSize: 25 })
-        });
-        const d = (await res.json()) as {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(1000, Math.max(50, end - Date.now()))));
+      }
+    };
+
+    setSyncProgress({ scanned: 0, estimated: 0, added: 0 });
+    setStatusMsg("Starting full Gmail analysis…");
+    try {
+      while (hasMore && !stopSyncRef.current) {
+        if (batches > 0 && consecutiveRetries === 0) {
+          // Gentle pacing between pages so Gmail's quota stays healthy through the entire mailbox.
+          await sleepWithCancel(1200);
+          if (stopSyncRef.current) break;
+        }
+
+        let res: Response;
+        let d: {
           ok?: boolean;
           scanned?: number;
           matched?: number;
           added?: number;
+          estimatedTotal?: number;
           hasMore?: boolean;
           nextPageToken?: string | null;
           nextAccountIndex?: number;
           errorCode?: string | null;
+          retryAfterSeconds?: number;
         };
 
-        if (!res.ok || d.ok === false || d.errorCode === "rate_limited" || d.errorCode === "app_rate_limited" || d.errorCode === "gmail_daily_quota") {
-          const code = d.errorCode ?? "sync_failed";
-          if (code === "rate_limited" || code === "app_rate_limited" || code === "gmail_daily_quota") {
-            setSyncResume({
-              accountIndex: d.nextAccountIndex ?? accountIndex,
-              pageToken: d.nextPageToken ?? pageToken
-            });
-            setSyncErrorCode(code);
-            setSyncError(
-              code === "gmail_daily_quota"
-                ? SYNC_ERROR_COPY.gmail_daily_quota
-                : code === "app_rate_limited"
-                  ? SYNC_ERROR_COPY.app_rate_limited
-                  : `Gmail paused briefly (rate limit) after checking ${totalScanned} emails. Wait ~30 seconds, then tap Continue sync.`
-            );
+        try {
+          res = await fetch("/api/sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ accountIndex, pageToken, pageSize: 25 })
+          });
+          d = (await res.json()) as typeof d;
+        } catch {
+          consecutiveRetries++;
+          if (consecutiveRetries > MAX_CONSECUTIVE_RETRIES) {
+            setSyncResume({ accountIndex, pageToken });
+            setSyncErrorCode("sync_failed");
+            setSyncError(`Connection interrupted after checking ${totalScanned} emails. Tap Retry to resume.`);
             setStatusMsg("");
-            await loadAll();
             return;
           }
+          const waitSec = Math.min(5 * consecutiveRetries, 30);
+          await sleepWithCancel(waitSec * 1000, (left) => {
+            setStatusMsg(`Network hiccup · retrying automatically in ${left}s (${totalScanned} checked)`);
+          });
+          continue;
+        }
+
+        if (!res.ok || d.ok === false || d.errorCode === "rate_limited" || d.errorCode === "app_rate_limited") {
+          const code = d.errorCode ?? "sync_failed";
+          // Auto-wait and resume automatically on transient Gmail or app rate limits (no manual click needed).
+          if (code === "rate_limited" || code === "app_rate_limited") {
+            consecutiveRetries++;
+            if (consecutiveRetries > MAX_CONSECUTIVE_RETRIES) {
+              setSyncResume({
+                accountIndex: d.nextAccountIndex ?? accountIndex,
+                pageToken: d.nextPageToken ?? pageToken
+              });
+              setSyncErrorCode(code);
+              setSyncError(`Gmail is still throttling after checking ${totalScanned} emails. Try again in a minute.`);
+              setStatusMsg("");
+              await loadAll();
+              return;
+            }
+            const nextAcct = d.nextAccountIndex ?? accountIndex;
+            const nextTok = d.nextPageToken ?? pageToken;
+            accountIndex = nextAcct;
+            pageToken = nextTok;
+            const waitSec = Math.min(
+              d.retryAfterSeconds ? Number(d.retryAfterSeconds) + 2 : 15 * consecutiveRetries,
+              60
+            );
+            await sleepWithCancel(waitSec * 1000, (left) => {
+              const estLabel = estimatedTotal > totalScanned ? ` / ~${estimatedTotal}` : "";
+              setStatusMsg(
+                `Gmail requested a brief pause · resuming automatically in ${left}s (${totalScanned}${estLabel} checked · ${totalAdded} found)`
+              );
+            });
+            continue;
+          }
+
           setSyncErrorCode(code);
           setSyncError(SYNC_ERROR_COPY[code] ?? SYNC_ERROR_COPY.sync_failed);
           if (
@@ -418,46 +472,50 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             setNeedsReconnect(true);
           }
           setStatusMsg("");
+          await loadAll();
           return;
         }
 
+        consecutiveRetries = 0;
+        batches++;
         totalScanned += d.scanned ?? 0;
         totalMatched += d.matched ?? 0;
         totalAdded += d.added ?? 0;
+        if ((d.estimatedTotal ?? 0) > estimatedTotal) {
+          estimatedTotal = d.estimatedTotal ?? 0;
+        }
         hasMore = Boolean(d.hasMore);
         pageToken = d.nextPageToken ?? null;
         accountIndex = d.nextAccountIndex ?? accountIndex + 1;
         setNeedsReconnect(false);
         setLastSyncedAt(Date.now());
+        setSyncProgress({ scanned: totalScanned, estimated: estimatedTotal, added: totalAdded });
+
+        const estLabel = estimatedTotal > totalScanned ? ` / ~${estimatedTotal}` : "";
         setStatusMsg(
           hasMore
-            ? `Analyzing Gmail… ${totalScanned} checked · ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"}`
+            ? `Analyzing all mail… ${totalScanned}${estLabel} emails checked · ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"}`
             : totalAdded > 0
-              ? `Analyzed ${totalScanned} emails · added ${totalAdded} deadline${totalAdded === 1 ? "" : "s"}`
+              ? `Finished analyzing all ${totalScanned} emails · added ${totalAdded} new deadline${totalAdded === 1 ? "" : "s"}`
               : totalMatched > 0
-                ? `Analyzed ${totalScanned} emails · schedule is up to date`
-                : `Analyzed ${totalScanned} emails · no deadlines found`
+                ? `Finished analyzing all ${totalScanned} emails · schedule is up to date`
+                : `Finished analyzing all ${totalScanned} emails · no deadline dates found`
         );
         if ((d.added ?? 0) > 0 || batches === 1) {
           await loadAll();
         }
       }
 
-      if (hasMore) {
+      if (stopSyncRef.current && hasMore) {
         setSyncResume({ accountIndex, pageToken });
-        setStatusMsg(
-          `Paused after ${totalScanned} emails (${totalAdded} new). Click Continue sync to analyze the rest.`
-        );
+        setStatusMsg(`Paused after analyzing ${totalScanned} emails (${totalAdded} new).`);
       } else {
         setSyncResume(null);
       }
       await loadAll();
       await checkAlerts();
-    } catch {
-      setSyncErrorCode("sync_failed");
-      setSyncError(SYNC_ERROR_COPY.sync_failed);
-      setStatusMsg("");
     } finally {
+      syncRunningRef.current = false;
       setSyncing(false);
     }
   }, [loadAll, checkAlerts]);
@@ -912,15 +970,30 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
           {!syncError && (syncing || statusMsg) && (
             <div className="sync-banner">
-              <span>{statusMsg}</span>
+              <div className="sync-banner-body">
+                <span>{statusMsg}</span>
+                {syncing && syncProgress && (
+                  <div className="sync-progress-track" aria-label="Gmail sync progress">
+                    <div
+                      className="sync-progress-fill"
+                      style={{
+                        width:
+                          syncProgress.estimated > 0
+                            ? `${Math.min(98, Math.max(4, Math.round((syncProgress.scanned / syncProgress.estimated) * 100)))}%`
+                            : "20%"
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
               <div className="sync-banner-actions">
                 {syncing && (
                   <button className="btn" onClick={() => { stopSyncRef.current = true; }}>Stop</button>
                 )}
                 {!syncing && syncResume && (
-                  <button className="btn btn-primary" onClick={() => void syncGmail(syncResume)}>Continue sync</button>
+                  <button className="btn btn-primary" onClick={() => void syncGmail(syncResume)}>Resume</button>
                 )}
-                {!syncing && (
+                {!syncing && !syncResume && (
                   <button className="btn" onClick={() => void syncGmail()}>Sync again</button>
                 )}
               </div>
