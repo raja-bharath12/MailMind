@@ -67,3 +67,12 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_user_fired ON notifications(user_id, fired_at_millis DESC);
+
+CREATE TABLE IF NOT EXISTS sender_rules (
+  id BIGSERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sender_key TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  created_at BIGINT NOT NULL,
+  UNIQUE(user_id, sender_key)
+);

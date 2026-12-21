@@ -11,6 +11,7 @@ export async function GET() {
     googleSecretConfigured: Boolean(process.env.GOOGLE_CLIENT_SECRET?.trim()),
     sessionConfigured: sessionSecret.length >= 32,
     encryptionConfigured: encKey.length >= 32,
-    appUrlConfigured: Boolean(process.env.NEXT_PUBLIC_APP_URL?.trim())
+    appUrlConfigured: Boolean(process.env.NEXT_PUBLIC_APP_URL?.trim()),
+    aiTriageConfigured: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim())
   });
 }

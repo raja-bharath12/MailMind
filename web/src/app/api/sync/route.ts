@@ -2,9 +2,9 @@ import { metric } from "@vercel/functions";
 import { NextRequest } from "next/server";
 import { analyzeEmailMessage } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
-import { clampTzOffset, getCategoryGroup, shouldKeepActiveReminder } from "@/lib/categories";
+import { clampTzOffset, extractSenderKey, getCategoryGroup, shouldKeepActiveReminder } from "@/lib/categories";
 import { buildTokenAad, decryptToken, encryptToken } from "@/lib/crypto";
-import { getSql } from "@/lib/db";
+import { ensureSenderRulesTable, getSql } from "@/lib/db";
 import { fetchGmailPage, GMAIL_ALL_MAIL_QUERY, refreshGoogleAccessToken } from "@/lib/gmail";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
@@ -66,6 +66,21 @@ export async function POST(request: NextRequest) {
 
   try {
     const sql = getSql();
+    const senderRuleMap = new Map<string, "MUTE" | "IMPORTANT">();
+    try {
+      await ensureSenderRulesTable();
+      const rules = (await sql`
+        SELECT sender_key, rule FROM sender_rules WHERE user_id = ${user.id}
+      `) as Array<{ sender_key: string; rule: string }>;
+      for (const r of rules) {
+        if (r.rule === "MUTE" || r.rule === "IMPORTANT") {
+          senderRuleMap.set(String(r.sender_key).toLowerCase(), r.rule);
+        }
+      }
+    } catch {
+      // Proceed cleanly if sender_rules cannot be initialized yet.
+    }
+
     const allAccounts = (await sql`
       SELECT id, email, refresh_token_encrypted
       FROM google_accounts
@@ -153,10 +168,18 @@ export async function POST(request: NextRequest) {
         const now = Date.now();
 
         for (const msg of page.messages) {
-          const analyzed = analyzeEmailMessage(msg);
+          const senderKey = extractSenderKey(msg.sender);
+          const matchedRule =
+            senderRuleMap.get(senderKey) ??
+            senderRuleMap.get(senderKey.split("@")[1] ?? "") ??
+            null;
+          const analyzed = analyzeEmailMessage({
+            ...msg,
+            senderRule: matchedRule
+          });
           if (!analyzed) continue;
 
-          // Keep Work/Other only for present & future dates; keep Billing for past 7 days + present & future.
+          // Keep Work/Other only for present & future dates; keep Billing & Security for past 7 days + present & future.
           const group = getCategoryGroup(analyzed.taskCategory, analyzed.title, analyzed.subject, analyzed.sourceSentence);
           if (!shouldKeepActiveReminder(group, analyzed.deadlineMillis, now, tzOffset)) {
             continue;

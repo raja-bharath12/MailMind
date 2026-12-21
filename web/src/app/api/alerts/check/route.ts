@@ -9,6 +9,7 @@ import {
   getBillingDaysOverdue,
   getBillingSubLabel,
   isDayBeforeAlertCandidate,
+  isSecurityAlertText,
   startOfDayWithOffset,
   toYmdWithOffset
 } from "@/lib/categories";
@@ -83,10 +84,38 @@ export async function POST(request: NextRequest) {
     }
 
     const dueYmd = toYmdWithOffset(deadlineMillis, tzOffset);
-    const isDayBeforeType = isDayBeforeAlertCandidate(category, title, subject, sourceSentence);
-    const subLabel = isDayBeforeType ? getBillingSubLabel(title, subject, sourceSentence) : "Due Today";
+    const isSecurity = isSecurityAlertText(category, title, subject, sourceSentence);
+    const isDayBeforeType = !isSecurity && isDayBeforeAlertCandidate(category, title, subject, sourceSentence);
+    const subLabel = isSecurity ? "Security Alert" : isDayBeforeType ? getBillingSubLabel(title, subject, sourceSentence) : "Due Today";
     const alreadyAlertedToday = notifiedMainAt > 0 && toYmdWithOffset(notifiedMainAt, tzOffset) === todayYmd;
     const snoozePending = customAt > now;
+
+    // 0. High-priority account security warning (last 7 days + today).
+    if (isSecurity && deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS) {
+      if (!alreadyAlertedToday && !snoozePending) {
+        const message = `Security alert${sender ? ` from ${sender}` : ""}: "${title}". Review immediately and ignore if recognized.`;
+        await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
+        const rows = (await sql`
+          INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
+          VALUES (${user.id}, ${id}, 'DUE', ${title}, ${sender}, ${sourceType}, 'HIGH', ${message}, ${deadlineMillis}, ${now}, FALSE)
+          RETURNING *
+        `) as Record<string, unknown>[];
+        triggered.push({
+          id: Number(rows[0].id),
+          reminderId: id,
+          kind: "DUE",
+          title,
+          sender,
+          sourceType,
+          priority: "HIGH",
+          message,
+          deadlineMillis,
+          firedAtMillis: now,
+          isRead: false
+        });
+      }
+      continue;
+    }
 
     // 1. Overdue payment / e-bill / delivery / bus booking (past 1–7 days): daily escalating alert.
     if (isDayBeforeType && deadlineMillis < todayStart && deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS) {

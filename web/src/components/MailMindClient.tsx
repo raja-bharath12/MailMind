@@ -2,11 +2,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  buildActionSummary,
   DAY_MS,
   getBillingDaysOverdue,
   getBillingSubLabel,
   getCategoryGroup,
   isDayBeforeAlertCandidate,
+  isSecurityAlertText,
+  mergeDuplicateItems,
   shouldKeepActiveReminder,
   startOfDayWithOffset,
   toYmdWithOffset,
@@ -14,9 +17,16 @@ import {
 } from "@/lib/categories";
 import type { NotificationDTO, Priority, ReminderDTO, SessionUser, TaskCategory } from "@/lib/types";
 
-type CategoryTab = CategoryGroup;
+type CategoryTab = "work" | "billing" | "other";
 type ExtraTab = "done" | "notifications" | "mail";
 type TabKey = CategoryTab | ExtraTab;
+
+interface SenderRuleItem {
+  id: number;
+  senderKey: string;
+  rule: "MUTE" | "IMPORTANT";
+  createdAt: number;
+}
 
 interface AccountInfo {
   id: number;
@@ -89,6 +99,7 @@ const CAT_LABELS: Record<string, string> = {
   INTERVIEW: "Interview",
   PAYMENT: "Billing",
   MEETING: "Meeting",
+  SECURITY: "Security Alert",
   IMPORTANT_WORK: "Important Work"
 };
 
@@ -184,7 +195,7 @@ function fmtDayHeading(ymd: string, now: number): string {
   return label;
 }
 
-function categoryGroupOf(r: ReminderDTO): CategoryTab {
+function categoryGroupOf(r: ReminderDTO): CategoryGroup {
   return getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence);
 }
 
@@ -207,6 +218,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [addAccountConsentOpen, setAddAccountConsentOpen] = useState(false);
   const [addAccountChecked, setAddAccountChecked] = useState(false);
   const [activeAccountEmail, setActiveAccountEmail] = useState<string>(user.email);
+  const [senderRulesOpen, setSenderRulesOpen] = useState(false);
+  const [senderRules, setSenderRules] = useState<SenderRuleItem[]>([]);
+  const [aiConfigured, setAiConfigured] = useState<boolean | null>(null);
   const [statusMsg, setStatusMsg] = useState("");
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncErrorCode, setSyncErrorCode] = useState<string | null>(null);
@@ -285,6 +299,48 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       }
     },
     [activeAccountEmail]
+  );
+
+  const loadSenderRules = useCallback(async () => {
+    try {
+      const res = await fetch("/api/senders", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as { rules?: SenderRuleItem[] };
+      setSenderRules(data.rules ?? []);
+    } catch {
+      // Ignore transient sender-rules fetch errors.
+    }
+  }, []);
+
+  const saveSenderRule = useCallback(
+    async (senderValue: string, rule: "MUTE" | "IMPORTANT") => {
+      if (!senderValue.trim()) return;
+      const displayName = senderValue.includes("<") ? senderValue.slice(0, senderValue.indexOf("<")).trim() : "";
+      const res = await fetch("/api/senders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sender: senderValue, displayName, rule })
+      });
+      if (res.ok) {
+        setStatusMsg(
+          rule === "MUTE"
+            ? `Muted "${senderValue}" — future emails from this sender will be skipped.`
+            : `Marked "${senderValue}" as Always Important.`
+        );
+        await Promise.all([loadSenderRules(), loadAll(), loadWorkDone(chartRange, chartValue)]);
+      }
+    },
+    [loadSenderRules, loadAll, loadWorkDone, chartRange, chartValue]
+  );
+
+  const deleteSenderRule = useCallback(
+    async (id: number) => {
+      const res = await fetch(`/api/senders?id=${encodeURIComponent(String(id))}`, { method: "DELETE" });
+      if (res.ok) {
+        await loadSenderRules();
+      }
+    },
+    [loadSenderRules]
   );
 
   const loadAccounts = useCallback(async (): Promise<AccountInfo[]> => {
@@ -730,6 +786,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
     void loadAll(linkedEmailParam || undefined);
     void checkAlerts();
+    void loadSenderRules();
+    void fetch("/api/health", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: { aiTriageConfigured?: boolean }) => setAiConfigured(Boolean(d.aiTriageConfigured)))
+      .catch(() => setAiConfigured(false));
 
     if (!autoSyncedRef.current) {
       autoSyncedRef.current = true;
@@ -786,7 +847,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     if (!pendingFocusId || reminders.length === 0) return;
     const match = reminders.find((r) => r.id === pendingFocusId);
     if (!match) return;
-    const targetTab: TabKey = match.status === "DONE" ? "done" : categoryGroupOf(match);
+    const grp = categoryGroupOf(match);
+    const targetTab: TabKey =
+      match.status === "DONE" ? "done" : grp === "security" ? "notifications" : grp;
     setTab(targetTab);
     setHighlightedId(match.id);
     setPendingFocusId(null);
@@ -901,6 +964,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const activeReminders = reminders.filter(
     (r) => r.status === "ACTIVE" && shouldKeepActiveReminder(categoryGroupOf(r), r.deadlineMillis, now, tzOffset)
   );
+  const securityAlerts = activeReminders
+    .filter((r) => categoryGroupOf(r) === "security")
+    .sort((a, b) => b.deadlineMillis - a.deadlineMillis);
 
   const billingOverdue = activeReminders
     .filter((r) => categoryGroupOf(r) === "billing" && r.deadlineMillis < weekStart)
@@ -910,6 +976,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     work: activeReminders.filter((r) => categoryGroupOf(r) === "work").length,
     billing: activeReminders.filter((r) => categoryGroupOf(r) === "billing").length,
     other: activeReminders.filter((r) => categoryGroupOf(r) === "other").length,
+    security: securityAlerts.length,
     billingOverdue: billingOverdue.length,
     done: reminders.filter((r) => r.status === "DONE").length
   };
@@ -927,13 +994,19 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const reminderById = new Map(reminders.map((r) => [r.id, r]));
   const isCategoryTab = tab === "work" || tab === "billing" || tab === "other";
 
-  const tabReminders = isCategoryTab
+  const rawTabReminders = isCategoryTab
     ? activeReminders.filter((r) => categoryGroupOf(r) === tab).sort((a, b) => a.deadlineMillis - b.deadlineMillis)
     : tab === "done"
       ? reminders.filter((r) => r.status === "DONE").sort((a, b) => (b.completedAtMillis || b.deadlineMillis) - (a.completedAtMillis || a.deadlineMillis))
       : [];
 
-  const tabOverdueBilling = tab === "billing" ? billingOverdue : [];
+  // Collapse duplicate reminders (e.g. follow-up emails for the same bill/interview) into one clean card.
+  const tabReminders = isCategoryTab
+    ? mergeDuplicateItems(rawTabReminders)
+    : rawTabReminders.map((r) => ({ ...r, mergedCount: 0 }));
+
+  const tabOverdueBilling =
+    tab === "billing" ? tabReminders.filter((r) => r.deadlineMillis < weekStart) : [];
   const tabThisWeek = isCategoryTab
     ? tabReminders.filter((r) => r.deadlineMillis >= weekStart && r.deadlineMillis < weekEnd)
     : [];
@@ -942,9 +1015,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     : [];
 
   // Group 1-week schedule chronologically by day for clear day + time planning.
-  const groupedWeekByDay: Array<{ ymd: string; items: ReminderDTO[] }> = [];
+  const groupedWeekByDay: Array<{ ymd: string; items: Array<ReminderDTO & { mergedCount: number }> }> = [];
   if (tabThisWeek.length > 0) {
-    const map = new Map<string, ReminderDTO[]>();
+    const map = new Map<string, Array<ReminderDTO & { mergedCount: number }>>();
     for (const r of tabThisWeek) {
       const ymd = toYmd(r.deadlineMillis);
       const list = map.get(ymd) ?? [];
@@ -1036,21 +1109,24 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     );
   }
 
-  function renderReminderCard(r: ReminderDTO) {
+  function renderReminderCard(r: ReminderDTO & { mergedCount?: number }) {
     const mailUrl = getGmailUrl(r.sourceType, r.sourceId, r.externalId);
     const group = categoryGroupOf(r);
     const daysOverdue =
       r.status === "ACTIVE" && group === "billing"
         ? getBillingDaysOverdue(r.deadlineMillis, now, tzOffset)
         : 0;
+    const actionSummary = buildActionSummary(r.taskCategory, r.title, r.sender, r.sourceSentence);
     return (
       <div
         key={r.id}
         id={`reminder-${r.id}`}
-        className={`rem-card prio-${daysOverdue > 0 ? "HIGH" : r.priority} ${highlightedId === r.id ? "highlighted" : ""}`}
+        className={`rem-card prio-${daysOverdue > 0 || group === "security" ? "HIGH" : r.priority} ${highlightedId === r.id ? "highlighted" : ""}`}
       >
         <div className="tags">
-          {daysOverdue > 0 ? (
+          {group === "security" ? (
+            <span className="tag HIGH">Security Alert</span>
+          ) : daysOverdue > 0 ? (
             <span className="tag HIGH">
               Overdue {daysOverdue} day{daysOverdue === 1 ? "" : "s"} · Daily reminder
             </span>
@@ -1063,9 +1139,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               : fmtDT(r.deadlineMillis)}
           </span>
           <span className="tag cat">{CAT_LABELS[r.taskCategory] ?? "Important Work"}</span>
-          <span className="tag src">{r.sourceType}</span>
+          {(r.mergedCount ?? 0) > 0 && (
+            <span className="tag src">+{r.mergedCount} merged</span>
+          )}
         </div>
         <div className="rem-title">{r.title}</div>
+        {actionSummary && <div className="action-summary">{actionSummary}</div>}
         <div className="rem-meta">
           <span>Due: <strong>{fmtDT(r.deadlineMillis)}</strong></span>
           <span>From: {r.sender || r.sourceId}</span>
@@ -1235,10 +1314,26 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                 <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("done"); }}>
                   <span>Completed</span><span>{counts.done}</span>
                 </button>
+                <button className="menu-item" onClick={() => { setUserMenuOpen(false); setSenderRulesOpen(true); void loadSenderRules(); }}>
+                  <span>Sender rules (Mute / Priority)</span><span>{senderRules.length}</span>
+                </button>
                 <button className="menu-item" onClick={() => { setUserMenuOpen(false); setDrawerOpen(true); }}>
                   <span>Work Done Chart</span>
                 </button>
                 <div className="menu-sep" />
+                <button
+                  className="menu-item"
+                  onClick={() => {
+                    setStatusMsg(
+                      aiConfigured
+                        ? "Smart AI sorting is enabled on the server (with rule fallback)."
+                        : "Smart rule-based sorting is active (noise blocker, security alerts, and dedup). Add GEMINI_API_KEY on Vercel to enable optional AI triage."
+                    );
+                    setUserMenuOpen(false);
+                  }}
+                >
+                  <span>Smart sorting</span><span>{aiConfigured ? "AI + Rules" : "Rules"}</span>
+                </button>
                 <button className="menu-item" onClick={() => { if ("Notification" in window) void Notification.requestPermission(); setUserMenuOpen(false); }}>
                   <span>Enable alerts</span>
                 </button>
@@ -1264,6 +1359,41 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             <div className="stat-card" onClick={() => setTab("other")}><div className="stat-k">Other</div><div className="stat-v">{counts.other}</div></div>
             <div className="stat-card" onClick={() => setDrawerOpen(true)}><div className="stat-k">Work Done</div><div className="stat-v green">{counts.done}</div></div>
           </div>
+
+          {securityAlerts.length > 0 && (
+            <section className="security-strip" aria-label="Security Alerts">
+              <div className="security-strip-head">
+                <span>Security Alerts ({securityAlerts.length})</span>
+                <span style={{ fontSize: 11.5, fontWeight: 600 }}>Account warnings · OTPs always skipped</span>
+              </div>
+              {securityAlerts.slice(0, 3).map((s) => (
+                <div key={s.id} className="security-row">
+                  <div style={{ flex: 1, minWidth: 180 }}>
+                    <div className="security-row-title">{s.title}</div>
+                    <div className="security-row-meta">
+                      {s.sender} · {fmtDT(s.deadlineMillis)}
+                    </div>
+                  </div>
+                  <div className="sync-banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void openMailViewer(s.sourceType, s.sourceId, s.externalId, s.subject || s.title, s.id)}
+                    >
+                      Go to Mail
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger-ghost btn-sm"
+                      onClick={() => void removeReminder(s.id)}
+                    >
+                      I recognize this
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </section>
+          )}
 
           {isCategoryTab && (
             <div className="week-subtitle">
@@ -1496,7 +1626,13 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                     const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
                     const dueYmd = toYmdWithOffset(n.deadlineMillis, tzOffset);
                     const tomorrowYmd = toYmdWithOffset(weekStart + DAY_MS, tzOffset);
-                    const sub = isDayBeforeAlertCandidate(
+                    const isSec = isSecurityAlertText(
+                      linked?.taskCategory ?? "IMPORTANT_WORK",
+                      n.title,
+                      linked?.subject ?? "",
+                      linked?.sourceSentence ?? ""
+                    );
+                    const sub = !isSec && isDayBeforeAlertCandidate(
                       linked?.taskCategory ?? "IMPORTANT_WORK",
                       n.title,
                       linked?.subject ?? "",
@@ -1504,8 +1640,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                     )
                       ? getBillingSubLabel(n.title, linked?.subject ?? "", linked?.sourceSentence ?? "")
                       : null;
-                    const alertBadge =
-                      n.kind === "FOLLOWUP"
+                    const alertBadge = isSec
+                      ? "Security Alert"
+                      : n.kind === "FOLLOWUP"
                         ? "Completion Check"
                         : dueYmd === tomorrowYmd && sub
                           ? `Tomorrow · ${sub}`
@@ -1878,6 +2015,32 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   Mark Done
                 </button>
               )}
+              {mailDetail.sender && (
+                <>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      const s = mailDetail.sender;
+                      setMailDetail(null);
+                      void saveSenderRule(s, "IMPORTANT");
+                    }}
+                  >
+                    Always Important
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger-ghost"
+                    onClick={() => {
+                      const s = mailDetail.sender;
+                      setMailDetail(null);
+                      void saveSenderRule(s, "MUTE");
+                    }}
+                  >
+                    Mute sender
+                  </button>
+                </>
+              )}
               {mailDetail.gmailExactUrl && (
                 <a
                   className="btn btn-primary"
@@ -1901,6 +2064,47 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               <button type="button" className="btn push" onClick={() => setMailDetail(null)}>
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sender rules manager modal (Mute / Always Important) */}
+      {senderRulesOpen && (
+        <div className="modal-backdrop" onClick={() => setSenderRulesOpen(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h2>Sender rules</h2>
+              <button type="button" className="icon-close" onClick={() => setSenderRulesOpen(false)}>&times;</button>
+            </div>
+            <p style={{ fontSize: 13, color: "var(--text-secondary)", marginBottom: 12 }}>
+              Open any email via <strong>Go to Mail</strong> to click <strong>Mute sender</strong> (hide noisy senders forever) or <strong>Always Important</strong> (boost priority).
+            </p>
+            {senderRules.length === 0 ? (
+              <div style={{ fontSize: 13, color: "var(--text-muted)", padding: "14px 0", textAlign: "center" }}>
+                No custom sender rules yet.
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: "50vh", overflowY: "auto" }}>
+                {senderRules.map((rule) => (
+                  <div key={rule.id} className="rule-row">
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 13, fontWeight: 650, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {rule.senderKey}
+                      </div>
+                      <span className={`tag ${rule.rule === "MUTE" ? "src" : "HIGH"}`}>
+                        {rule.rule === "MUTE" ? "Muted" : "Always Important"}
+                      </span>
+                    </div>
+                    <button type="button" className="btn btn-sm" onClick={() => void deleteSenderRule(rule.id)}>
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
+              <button type="button" className="btn btn-primary" onClick={() => setSenderRulesOpen(false)}>Done</button>
             </div>
           </div>
         </div>

@@ -5,6 +5,7 @@ export type TaskCategory =
   | "INTERVIEW"
   | "PAYMENT"
   | "MEETING"
+  | "SECURITY"
   | "IMPORTANT_WORK";
 export type SourceType = "EMAIL" | "SMS" | "MANUAL";
 export type AlertKind = "MORNING" | "DUE" | "FOLLOWUP";

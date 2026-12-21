@@ -98,9 +98,10 @@ export async function GET(request: NextRequest) {
 
   let buckets: Array<{ label: string; completed: number; pending: number; overdue: number }> = [];
   if (range === "day") {
-    const groups: Array<{ key: "work" | "billing" | "other"; label: string }> = [
+    const groups: Array<{ key: "work" | "billing" | "security" | "other"; label: string }> = [
       { key: "work", label: "Work" },
       { key: "billing", label: "Billing" },
+      { key: "security", label: "Sec" },
       { key: "other", label: "Other" }
     ];
     buckets = groups.map((g) => {

@@ -1,3 +1,4 @@
+import { isDayBeforeAlertCandidate, isSecurityAlertText } from "./categories";
 import type { Priority, TaskCategory } from "./types";
 
 const STRONG_KEYWORDS = [
@@ -20,6 +21,9 @@ const WEAK_KEYWORDS = [
   "event", "task", "test", "fee", "before", "expires on", "closing soon"
 ];
 
+const PROMO_NOISE_PATTERN =
+  /(\b\d{1,2}%\s*off\b|\bflat discount\b|\bflash sale\b|\bclearance sale\b|\byour shot at\b|\bwin\s*\$|\bgiveaway\b|\bsweepstakes\b|\bintroducing\b|\bnew feature\b|\bproduct update\b|\b2\.0 is here\b|\bwebinar replay\b|\bupgrade now\b|\brefer a friend\b|\blimited[- ]time deal\b|\bblack friday\b|\bcyber monday\b|\bweekly digest\b|\bnewsletter\b|\bspecial offer\b|\bexclusive deal\b)/i;
+
 const MONTH_INDEX: Record<string, number> = {
   jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
   may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7,
@@ -35,6 +39,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MONTH_NAMES = "(?:jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)";
 
 export function classifyTaskCategory(title: string, body: string): TaskCategory {
+  if (isSecurityAlertText("", title, "", body)) return "SECURITY";
   const text = `${title} ${body}`.toLowerCase();
   if (/\b(fee|fees|payment|pay now|invoice|emi|bill|ebill|e-bill|electricity|water bill|gas bill|broadband|wifi|billing|renewal|renew|tuition|overdue|expires|subscription|ends soon|ending soon|receipt|statement|premium|recharge|rent|auto-debit|membership|insurance|delivery|out for delivery|delivered|shipment|shipped|dispatch|courier|parcel|package|arriving today|arriving tomorrow|expected delivery|bus|bus booking|bus ticket|redbus|abhibus|ksrtc|tnstc|apsrtc|boarding|departure|pnr|e-ticket|eticket|journey)\b/.test(text)) return "PAYMENT";
   if (/\b(interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted|hiring|intern|internship)\b/.test(text)) return "INTERVIEW";
@@ -237,6 +242,37 @@ export function looksLikeOtp(text: string): boolean {
   return /\b\d{4,8}\b/.test(text) && /\b(code|pin|verify|login)\b/i.test(text);
 }
 
+export function isHighValueEmail(subject: string, body: string): boolean {
+  const combined = `${subject} ${body}`;
+  if (isSecurityAlertText("", subject, subject, body)) return true;
+  if (isDayBeforeAlertCandidate("", subject, subject, body)) return true;
+  return /\b(interview|shortlisted|offer letter|hall ticket|assessment|coding test|online test|exam|assignment|placement drive|viva)\b/i.test(combined);
+}
+
+export function isNoiseOrPromoEmail(input: {
+  subject: string;
+  body: string;
+  labels: string[];
+  isBulk?: boolean;
+}): boolean {
+  const highValue = isHighValueEmail(input.subject, input.body);
+  if (highValue) return false;
+
+  const isPromoLabel =
+    input.labels.includes("CATEGORY_PROMOTIONS") ||
+    input.labels.includes("CATEGORY_SOCIAL") ||
+    input.labels.includes("CATEGORY_FORUMS");
+
+  if (isPromoLabel || input.isBulk) {
+    return true;
+  }
+  return PROMO_NOISE_PATTERN.test(`${input.subject} ${input.body.slice(0, 600)}`);
+}
+
+export function redactPotentialOtps(text: string): string {
+  return text.replace(/\b\d{4,8}\b/g, "[REDACTED]");
+}
+
 export function analyzeEmailMessage(input: {
   externalId: string;
   sender: string;
@@ -244,28 +280,76 @@ export function analyzeEmailMessage(input: {
   body: string;
   receivedAtMillis: number;
   labels: string[];
+  isBulk?: boolean;
+  senderRule?: "MUTE" | "IMPORTANT" | null;
 }) {
+  if (input.senderRule === "MUTE") {
+    return null;
+  }
+
+  // Strictly skip pure OTP / one-time verification code emails; keep real security warnings (with codes redacted).
+  const isSecurity = isSecurityAlertText("", input.subject, input.subject, input.body.slice(0, 800));
+  const combinedHeader = `${input.subject} ${input.body.slice(0, 260)}`;
+  if (!isSecurity && looksLikeOtp(combinedHeader)) {
+    return null;
+  }
+
+  const cleanTitle = input.subject.replace(/^(re|fwd):\s*/i, "").trim().slice(0, 80);
+
+  // High-priority security warnings surface immediately even without a deadline date.
+  if (isSecurity) {
+    const firstSentence = redactPotentialOtps(
+      (input.body.split(/(?<=[.!?\n])\s+/).find((s) => s.trim().length > 12) ?? input.subject)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 170)
+    );
+    return {
+      externalId: input.externalId,
+      title: redactPotentialOtps(cleanTitle || "Security alert"),
+      taskCategory: "SECURITY" as TaskCategory,
+      sender: extractSenderDisplay(input.sender),
+      subject: redactPotentialOtps(input.subject),
+      sourceSentence: firstSentence,
+      deadlineMillis: input.receivedAtMillis > 0 ? input.receivedAtMillis : Date.now(),
+      priority: "HIGH" as Priority,
+      score: 98,
+      isUnsure: false,
+      sourceDeleted: input.labels.includes("TRASH")
+    };
+  }
+
+  // Smart Noise Blocker: drop boring promotions, contests, newsletters, and product launches
+  // unless the user explicitly marked this sender as IMPORTANT.
+  if (input.senderRule !== "IMPORTANT" && isNoiseOrPromoEmail(input)) {
+    return null;
+  }
+
   const keywordScore = scoreKeywords(input.subject, input.body);
   const extracted = extractDeadline(input.subject, input.body, input.receivedAtMillis);
-  const importantOrStarred = input.labels.includes("IMPORTANT") || input.labels.includes("STARRED");
+  const importantOrStarred =
+    input.senderRule === "IMPORTANT" ||
+    input.labels.includes("IMPORTANT") ||
+    input.labels.includes("STARRED");
   if (!extracted || (keywordScore === 0 && !importantOrStarred)) {
     return null;
   }
   const lowerSender = input.sender.toLowerCase();
-  const senderScore = importantOrStarred || /\.edu|\.ac\.|bank|accounts|placement|exam/.test(lowerSender) ? 25 : 10;
+  const senderScore = importantOrStarred || /\.edu|\.ac\.|bank|accounts|placement|exam|gov\.in|tneb/.test(lowerSender) ? 25 : 10;
   const { score, priority } = computePriority(extracted.deadlineMillis, Date.now(), senderScore, keywordScore);
-  const cleanTitle = input.subject.replace(/^(re|fwd):\s*/i, "").trim().slice(0, 80) || extracted.sourceSentence.slice(0, 80);
+  const boostedScore = input.senderRule === "IMPORTANT" ? Math.min(100, score + 15) : score;
+  const boostedPriority: Priority = boostedScore >= 70 ? "HIGH" : boostedScore >= 40 ? "MEDIUM" : priority;
 
   return {
     externalId: input.externalId,
-    title: cleanTitle,
+    title: cleanTitle || extracted.sourceSentence.slice(0, 80),
     taskCategory: classifyTaskCategory(input.subject, input.body),
     sender: extractSenderDisplay(input.sender),
     subject: input.subject,
     sourceSentence: extracted.sourceSentence,
     deadlineMillis: extracted.deadlineMillis,
-    priority,
-    score,
+    priority: boostedPriority,
+    score: boostedScore,
     isUnsure: extracted.isUnsure,
     sourceDeleted: input.labels.includes("TRASH")
   };

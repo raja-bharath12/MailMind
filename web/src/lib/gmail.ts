@@ -32,6 +32,7 @@ export interface FetchedGmailMessage {
   snippet: string;
   receivedAtMillis: number;
   labels: string[];
+  isBulk?: boolean;
 }
 
 export interface GmailPageResult {
@@ -259,6 +260,16 @@ export async function fetchGmailPage(
 
         const internalDate = Number(msg.internalDate ?? "0");
         const externalId = (msg.threadId || msg.id).trim();
+        const listUnsubscribe = headerVal("List-Unsubscribe");
+        const precedence = headerVal("Precedence").toLowerCase();
+        const autoSubmitted = headerVal("Auto-Submitted").toLowerCase();
+        const isBulk = Boolean(
+          listUnsubscribe ||
+          precedence === "bulk" ||
+          precedence === "list" ||
+          precedence === "junk" ||
+          (autoSubmitted && autoSubmitted !== "no")
+        );
         return {
           externalId,
           messageId: msg.id,
@@ -267,7 +278,8 @@ export async function fetchGmailPage(
           body,
           snippet,
           receivedAtMillis: internalDate > 0 ? internalDate : Date.now(),
-          labels: msg.labelIds ?? []
+          labels: msg.labelIds ?? [],
+          isBulk
         };
       })
     );
