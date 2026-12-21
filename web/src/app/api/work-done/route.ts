@@ -17,6 +17,8 @@ export async function GET(request: NextRequest) {
   }
 
   const tzOffset = clampTzOffset(request.nextUrl.searchParams.get("tzOffset"));
+  const selectedAccount = (request.nextUrl.searchParams.get("account") ?? "").trim().toLowerCase();
+  const isPrimaryAccount = !selectedAccount || selectedAccount === user.email.toLowerCase();
 
   const rawRange = request.nextUrl.searchParams.get("range") ?? "day";
   const range: "day" | "month" | "year" = rawRange === "month" || rawRange === "year" ? rawRange : "day";
@@ -32,7 +34,7 @@ export async function GET(request: NextRequest) {
   const now = Date.now();
   const sql = getSql();
   const rows = (await sql`
-    SELECT id, title, task_category, status, deadline_millis, completed_at_millis
+    SELECT id, title, task_category, status, deadline_millis, completed_at_millis, source_type, source_id
     FROM reminders
     WHERE user_id = ${user.id} AND status != 'DISMISSED'
     ORDER BY deadline_millis ASC
@@ -43,13 +45,23 @@ export async function GET(request: NextRequest) {
     status: string;
     deadline_millis: number;
     completed_at_millis: number;
+    source_type: string;
+    source_id: string;
   }>;
 
-  const allCompletedTotal = rows.filter((r) => r.status === "DONE").length;
+  const accountRows = selectedAccount
+    ? rows.filter((r) =>
+        r.source_type === "EMAIL"
+          ? r.source_id.toLowerCase() === selectedAccount
+          : isPrimaryAccount
+      )
+    : rows;
+
+  const allCompletedTotal = accountRows.filter((r) => r.status === "DONE").length;
 
   // Include a DONE task in the period when EITHER it was completed in that period OR its deadline is in that period,
   // so clicking "Done" immediately increments the Work Done chart and appears inside the chart drawer.
-  const tasks = rows
+  const tasks = accountRows
     .map((r) => {
       const deadlineMillis = Number(r.deadline_millis);
       const completedAtMillis = Number(r.completed_at_millis ?? 0);

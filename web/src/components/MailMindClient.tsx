@@ -19,9 +19,21 @@ interface AccountInfo {
   id: number;
   email: string;
   display_name: string;
+  color?: number;
+  is_primary?: boolean;
   enabled: boolean;
   needs_reconnect: boolean;
   last_sync_millis: string | number;
+}
+
+function colorIntToHex(color?: number): string {
+  if (!color || !Number.isFinite(color)) return "#3B5BDB";
+  return `#${(color & 0xffffff).toString(16).padStart(6, "0")}`;
+}
+
+function emailInitial(name: string, email: string): string {
+  const s = (name || email || "U").trim();
+  return s ? s[0].toUpperCase() : "U";
 }
 
 interface MailMessageItem {
@@ -185,6 +197,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [toasts, setToasts] = useState<NotificationDTO[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [syncProgress, setSyncProgress] = useState<{ scanned: number; estimated: number; added: number } | null>(null);
+  const [accounts, setAccounts] = useState<AccountInfo[]>([]);
+  const [activeAccountEmail, setActiveAccountEmail] = useState<string>(user.email);
   const [statusMsg, setStatusMsg] = useState("");
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncErrorCode, setSyncErrorCode] = useState<string | null>(null);
@@ -230,11 +244,14 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   });
   const [note, setNote] = useState("");
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (overrideAccount?: string) => {
+    const acct = (overrideAccount ?? activeAccountEmail).trim();
     const tzOffset = new Date().getTimezoneOffset();
+    const acctParam = acct ? `&account=${encodeURIComponent(acct)}` : "";
+    const nAcctParam = acct ? `?account=${encodeURIComponent(acct)}` : "";
     const [rRes, nRes] = await Promise.all([
-      fetch(`/api/reminders?tzOffset=${tzOffset}`, { cache: "no-store" }),
-      fetch("/api/notifications", { cache: "no-store" })
+      fetch(`/api/reminders?tzOffset=${tzOffset}${acctParam}`, { cache: "no-store" }),
+      fetch(`/api/notifications${nAcctParam}`, { cache: "no-store" })
     ]);
     if (rRes.ok) {
       const data = (await rRes.json()) as { reminders: ReminderDTO[] };
@@ -244,16 +261,34 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       const data = (await nRes.json()) as { notifications: NotificationDTO[] };
       setNotifications(data.notifications);
     }
-  }, []);
+  }, [activeAccountEmail]);
 
-  const loadWorkDone = useCallback(async (range: "day" | "month" | "year", value: string) => {
-    const tzOffset = new Date().getTimezoneOffset();
-    const res = await fetch(
-      `/api/work-done?range=${range}&value=${encodeURIComponent(value)}&tzOffset=${tzOffset}`,
-      { cache: "no-store" }
-    );
-    if (res.ok) {
-      setWorkDone((await res.json()) as WorkDoneResponse);
+  const loadWorkDone = useCallback(
+    async (range: "day" | "month" | "year", value: string, overrideAccount?: string) => {
+      const acct = (overrideAccount ?? activeAccountEmail).trim();
+      const tzOffset = new Date().getTimezoneOffset();
+      const acctParam = acct ? `&account=${encodeURIComponent(acct)}` : "";
+      const res = await fetch(
+        `/api/work-done?range=${range}&value=${encodeURIComponent(value)}&tzOffset=${tzOffset}${acctParam}`,
+        { cache: "no-store" }
+      );
+      if (res.ok) {
+        setWorkDone((await res.json()) as WorkDoneResponse);
+      }
+    },
+    [activeAccountEmail]
+  );
+
+  const loadAccounts = useCallback(async (): Promise<AccountInfo[]> => {
+    try {
+      const meRes = await fetch("/api/auth/me", { cache: "no-store" });
+      if (!meRes.ok) return [];
+      const meData = (await meRes.json()) as { accounts?: AccountInfo[] };
+      const list = meData.accounts ?? [];
+      setAccounts(list);
+      return list;
+    } catch {
+      return [];
     }
   }, []);
 
@@ -428,7 +463,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     [mailQuery, mailIncludeAll, mailAccountId]
   );
 
-  const syncGmail = useCallback(async (resume?: { accountIndex: number; pageToken: string | null }) => {
+  const syncGmail = useCallback(async (resume?: { accountIndex: number; pageToken: string | null }, targetEmail?: string) => {
     if (syncRunningRef.current) return;
     syncRunningRef.current = true;
     stopSyncRef.current = false;
@@ -436,6 +471,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     setSyncError(null);
     setSyncErrorCode(null);
     setSyncResume(null);
+    const scopedEmail = (targetEmail ?? activeAccountEmail).trim();
     let totalScanned = 0;
     let totalMatched = 0;
     let totalAdded = 0;
@@ -489,7 +525,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               accountIndex,
               pageToken,
               pageSize: 25,
-              tzOffset: new Date().getTimezoneOffset()
+              tzOffset: new Date().getTimezoneOffset(),
+              accountEmail: scopedEmail || undefined
             })
           });
           d = (await res.json()) as typeof d;
@@ -593,23 +630,79 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       } else {
         setSyncResume(null);
       }
-      await loadAll();
+      await loadAll(scopedEmail || undefined);
       await checkAlerts();
     } finally {
       syncRunningRef.current = false;
       setSyncing(false);
     }
-  }, [loadAll, checkAlerts]);
+  }, [loadAll, checkAlerts, activeAccountEmail]);
+
+  const switchAccount = useCallback(
+    async (acct: AccountInfo) => {
+      setUserMenuOpen(false);
+      setActiveAccountEmail(acct.email);
+      setMailAccountId(acct.id);
+      setMailItems([]);
+      setMailNextToken(null);
+      setMailLoadedOnce(false);
+      setStatusMsg("");
+      setSyncError(null);
+      setNeedsReconnect(Boolean(acct.needs_reconnect));
+      await Promise.all([
+        loadAll(acct.email),
+        loadWorkDone(chartRange, chartValue, acct.email)
+      ]);
+      if (tab === "mail") {
+        void loadMail({ reset: true, accountId: acct.id });
+      }
+    },
+    [loadAll, loadWorkDone, chartRange, chartValue, tab, loadMail]
+  );
+
+  const unlinkAccount = useCallback(
+    async (acct: AccountInfo) => {
+      const ok = window.confirm(
+        `Remove ${acct.email}? Its Google token will be revoked and only its reminders will be deleted.`
+      );
+      if (!ok) return;
+      const res = await fetch(`/api/accounts/${acct.id}`, { method: "DELETE" });
+      if (!res.ok) {
+        setSyncError("Could not remove that linked account right now.");
+        return;
+      }
+      const updated = await loadAccounts();
+      if (activeAccountEmail.toLowerCase() === acct.email.toLowerCase()) {
+        const primary = updated.find((a) => a.is_primary) ?? updated[0];
+        if (primary) {
+          await switchAccount(primary);
+        } else {
+          setActiveAccountEmail(user.email);
+          await loadAll(user.email);
+        }
+      }
+    },
+    [loadAccounts, activeAccountEmail, switchAccount, loadAll, user.email]
+  );
 
   useEffect(() => {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => undefined);
     }
     const urlParams = new URLSearchParams(window.location.search);
+    const linkedEmailParam = (urlParams.get("linkedAccount") ?? "").trim();
     const paramId = Number(urlParams.get("reminderId") ?? "0");
+    let cleaned = false;
     if (Number.isInteger(paramId) && paramId > 0) {
       setPendingFocusId(paramId);
       urlParams.delete("reminderId");
+      cleaned = true;
+    }
+    if (linkedEmailParam) {
+      urlParams.delete("linkedAccount");
+      cleaned = true;
+    }
+    if (cleaned) {
       const next = urlParams.toString();
       window.history.replaceState({}, "", next ? `${window.location.pathname}?${next}` : window.location.pathname);
     }
@@ -624,27 +717,34 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       navigator.serviceWorker.addEventListener("message", onSwMessage);
     }
 
-    void loadAll();
+    void loadAll(linkedEmailParam || undefined);
     void checkAlerts();
 
     if (!autoSyncedRef.current) {
       autoSyncedRef.current = true;
       void (async () => {
-        try {
-          const meRes = await fetch("/api/auth/me", { cache: "no-store" });
-          if (!meRes.ok) return;
-          const meData = (await meRes.json()) as { accounts?: AccountInfo[] };
-          const accounts = meData.accounts ?? [];
-          if (accounts.some((a) => a.needs_reconnect)) {
-            setNeedsReconnect(true);
+        const list = await loadAccounts();
+        if (linkedEmailParam) {
+          const linked = list.find((a) => a.email.toLowerCase() === linkedEmailParam.toLowerCase());
+          if (linked) {
+            setActiveAccountEmail(linked.email);
+            setMailAccountId(linked.id);
+            setNeedsReconnect(false);
+            setLastSyncedAt(Number(linked.last_sync_millis || 0));
+            await syncGmail(undefined, linked.email);
+            return;
           }
-          const latestSync = accounts.reduce((max, a) => Math.max(max, Number(a.last_sync_millis || 0)), 0);
-          setLastSyncedAt(latestSync);
-          if (accounts.length > 0 && latestSync === 0) {
-            await syncGmail();
+        }
+        const primary = list.find((a) => a.is_primary) ?? list[0];
+        if (primary) {
+          setActiveAccountEmail(primary.email);
+          setMailAccountId(primary.id);
+          if (primary.needs_reconnect) setNeedsReconnect(true);
+          const latest = Number(primary.last_sync_millis || 0);
+          setLastSyncedAt(latest);
+          if (latest === 0) {
+            await syncGmail(undefined, primary.email);
           }
-        } catch {
-          // Ignore transient status fetch failure.
         }
       })();
     }
@@ -656,7 +756,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         navigator.serviceWorker.removeEventListener("message", onSwMessage);
       }
     };
-  }, [loadAll, checkAlerts, syncGmail]);
+    // Run initial bootstrap once on mount; account switches trigger explicit reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!userMenuOpen) return;
@@ -854,7 +956,14 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
   const activeToast = toasts[0] ?? null;
   const extraToastCount = Math.max(0, toasts.length - 1);
-  const initial = userInitialOf(user);
+  const activeAccountObj =
+    accounts.find((a) => a.email.toLowerCase() === activeAccountEmail.toLowerCase()) ??
+    accounts.find((a) => a.is_primary) ??
+    null;
+  const activeDisplayName = activeAccountObj?.display_name || user.displayName || activeAccountEmail;
+  const activeInitial = emailInitial(activeDisplayName, activeAccountEmail || user.email);
+  const activeAvatarColor = colorIntToHex(activeAccountObj?.color);
+  const isViewingPrimary = activeAccountEmail.toLowerCase() === user.email.toLowerCase();
 
   function renderReminderCard(r: ReminderDTO) {
     const mailUrl = getGmailUrl(r.sourceType, r.sourceId, r.externalId);
@@ -964,23 +1073,82 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             <button
               type="button"
               className="avatar-btn"
-              aria-label={`Account menu for ${user.displayName || user.email}`}
+              style={{
+                background: activeAvatarColor,
+                borderColor: activeAvatarColor,
+                color: "#FFFFFF"
+              }}
+              aria-label={`Account menu for ${activeDisplayName}`}
               aria-expanded={userMenuOpen}
               onClick={() => setUserMenuOpen((o) => !o)}
             >
-              {initial}
+              {activeInitial}
             </button>
             {userMenuOpen && (
               <div className="user-menu" role="menu">
                 <div className="user-menu-head">
-                  <strong>{user.displayName || "Account"}</strong>
-                  <span>{user.email}</span>
+                  <strong>{activeDisplayName}</strong>
+                  <span>{activeAccountEmail}{isViewingPrimary ? " · Primary" : ""}</span>
                 </div>
+
+                {accounts.length > 0 && (
+                  <div className="acct-list">
+                    <div className="acct-section-label">Google Accounts</div>
+                    {accounts.map((acct) => {
+                      const isCurrent = acct.email.toLowerCase() === activeAccountEmail.toLowerCase();
+                      const hex = colorIntToHex(acct.color);
+                      return (
+                        <div
+                          key={acct.id}
+                          className={`acct-row ${isCurrent ? "active" : ""}`}
+                          role="menuitem"
+                          onClick={() => void switchAccount(acct)}
+                        >
+                          <span className="acct-dot" style={{ background: hex }}>
+                            {emailInitial(acct.display_name, acct.email)}
+                          </span>
+                          <div className="acct-info">
+                            <strong>{acct.display_name || acct.email}</strong>
+                            <span>{acct.email}</span>
+                          </div>
+                          {acct.needs_reconnect ? (
+                            <a
+                              className="acct-pill warn"
+                              href={`/api/auth/google?mode=link&hint=${encodeURIComponent(acct.email)}`}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              Reconnect
+                            </a>
+                          ) : acct.is_primary ? (
+                            <span className="acct-pill">Primary</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="icon-close"
+                              aria-label={`Remove ${acct.email}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void unlinkAccount(acct);
+                              }}
+                            >
+                              &times;
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    <a className="acct-add-link" href="/api/auth/google?mode=link">
+                      + Add another Google account
+                    </a>
+                  </div>
+                )}
+
+                <div className="menu-sep" />
                 <button className="menu-item" onClick={() => { setUserMenuOpen(false); setAddOpen(true); }}>
                   <span>+ Set Reminder</span>
                 </button>
                 <button className="menu-item" disabled={syncing} onClick={() => { setUserMenuOpen(false); void syncGmail(); }}>
-                  <span>{syncing ? "Syncing Gmail…" : "Sync Gmail"}</span>
+                  <span>{syncing ? "Syncing Gmail…" : "Sync this account"}</span>
                 </button>
                 <button className="menu-item" onClick={() => { setUserMenuOpen(false); setTab("mail"); }}>
                   <span>All Mail</span>
@@ -1026,7 +1194,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   ? "Past 7 days overdue (daily alerts) + upcoming"
                   : `Present & upcoming · This week ${weekRangeLabel}`}
               </span>
-              <span>{tab === "billing" ? "Older than 7 days hidden" : "Past events & assessments skipped"}</span>
+              <span>{activeAccountEmail}</span>
             </div>
           )}
 
@@ -1045,7 +1213,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                   </a>
                 )}
                 {(needsReconnect || syncErrorCode === "gmail_api_forbidden" || syncErrorCode === "gmail_scope_missing") && (
-                  <a className="btn btn-primary" href="/api/auth/google">Reconnect</a>
+                  <a
+                    className="btn btn-primary"
+                    href={`/api/auth/google?mode=link&hint=${encodeURIComponent(activeAccountEmail)}`}
+                  >
+                    Reconnect
+                  </a>
                 )}
                 {(syncErrorCode === "rate_limited" || syncErrorCode === "app_rate_limited") && syncResume ? (
                   <button className="btn btn-primary" onClick={() => void syncGmail(syncResume)} disabled={syncing}>Continue sync</button>

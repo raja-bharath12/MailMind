@@ -4,6 +4,7 @@ import {
   createSessionCookieValue,
   getAppOrigin,
   getOAuthStateCookieName,
+  getServerSessionUser,
   getSessionCookieName,
   readOAuthStateCookieFromRequest,
   SESSION_TTL_SECONDS
@@ -20,11 +21,14 @@ import { checkRateLimit } from "@/lib/rateLimit";
 import { getClientIpHashSource, withNoStore } from "@/lib/security";
 
 const GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+const ACCOUNT_COLORS = [0x3b5bdb, 0x0ca678, 0xf08c00, 0xae3ec9, 0xe03131, 0x1098ad];
 
 interface OAuthTx {
   state: string;
   codeVerifier: string;
   nonce: string;
+  mode?: "signin" | "link";
+  ownerUserId?: string | null;
   exp: number;
 }
 
@@ -91,6 +95,15 @@ export async function GET(request: NextRequest) {
     return redirectWithAuthError(origin, "invalid_state", isHttps);
   }
 
+  const isLinking = tx.mode === "link";
+  if (isLinking) {
+    const currentUser = await getServerSessionUser();
+    if (!currentUser || !tx.ownerUserId || !timingSafeEqualStrings(currentUser.id, tx.ownerUserId)) {
+      metric("mailmind.auth.callback", 1, { outcome: "link_session_mismatch" });
+      return redirectWithAuthError(origin, "invalid_state", isHttps);
+    }
+  }
+
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
   if (!clientId || !clientSecret) {
@@ -143,23 +156,32 @@ export async function GET(request: NextRequest) {
 
     const now = Date.now();
     const sql = getSql();
-    await sql`
-      INSERT INTO users (id, email, display_name, created_at, updated_at)
-      VALUES (${verified.sub}, ${verified.email}, ${verified.name}, ${now}, ${now})
-      ON CONFLICT (id) DO UPDATE SET
-        email = EXCLUDED.email,
-        display_name = EXCLUDED.display_name,
-        updated_at = EXCLUDED.updated_at
-    `;
+    const targetUserId = isLinking && tx.ownerUserId ? tx.ownerUserId : verified.sub;
+
+    if (!isLinking) {
+      await sql`
+        INSERT INTO users (id, email, display_name, created_at, updated_at)
+        VALUES (${verified.sub}, ${verified.email}, ${verified.name}, ${now}, ${now})
+        ON CONFLICT (id) DO UPDATE SET
+          email = EXCLUDED.email,
+          display_name = EXCLUDED.display_name,
+          updated_at = EXCLUDED.updated_at
+      `;
+    }
+
+    const existingCountRows = (await sql`
+      SELECT COUNT(*)::int AS cnt FROM google_accounts WHERE user_id = ${targetUserId}
+    `) as Array<{ cnt: number }>;
+    const nextColor = ACCOUNT_COLORS[(existingCountRows[0]?.cnt ?? 0) % ACCOUNT_COLORS.length];
 
     const encryptedRefresh = tokenData.refresh_token
-      ? encryptToken(tokenData.refresh_token, buildTokenAad(verified.sub, verified.email))
+      ? encryptToken(tokenData.refresh_token, buildTokenAad(targetUserId, verified.email))
       : null;
 
     if (encryptedRefresh) {
       await sql`
-        INSERT INTO google_accounts (user_id, email, display_name, refresh_token_encrypted, enabled, needs_reconnect, last_sync_millis)
-        VALUES (${verified.sub}, ${verified.email}, ${verified.name}, ${encryptedRefresh}, TRUE, FALSE, 0)
+        INSERT INTO google_accounts (user_id, email, display_name, refresh_token_encrypted, color, enabled, needs_reconnect, last_sync_millis)
+        VALUES (${targetUserId}, ${verified.email}, ${verified.name}, ${encryptedRefresh}, ${nextColor}, TRUE, FALSE, 0)
         ON CONFLICT (user_id, email) DO UPDATE SET
           display_name = EXCLUDED.display_name,
           refresh_token_encrypted = EXCLUDED.refresh_token_encrypted,
@@ -167,12 +189,20 @@ export async function GET(request: NextRequest) {
       `;
     } else {
       await sql`
-        INSERT INTO google_accounts (user_id, email, display_name, enabled, needs_reconnect, last_sync_millis)
-        VALUES (${verified.sub}, ${verified.email}, ${verified.name}, TRUE, FALSE, 0)
+        INSERT INTO google_accounts (user_id, email, display_name, color, enabled, needs_reconnect, last_sync_millis)
+        VALUES (${targetUserId}, ${verified.email}, ${verified.name}, ${nextColor}, TRUE, FALSE, 0)
         ON CONFLICT (user_id, email) DO UPDATE SET
           display_name = EXCLUDED.display_name,
           needs_reconnect = FALSE
       `;
+    }
+
+    // Keep the primary session intact when linking an additional Google account.
+    if (isLinking) {
+      const response = NextResponse.redirect(`${origin}/?linkedAccount=${encodeURIComponent(verified.email)}`);
+      clearOAuthCookie(response, isHttps);
+      metric("mailmind.auth.callback", 1, { outcome: "linked" });
+      return withNoStore(response);
     }
 
     const cookieValue = createSessionCookieValue({

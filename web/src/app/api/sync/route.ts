@@ -45,7 +45,7 @@ export async function POST(request: NextRequest) {
     return res;
   }
 
-  let body: { pageToken?: string; accountIndex?: number; pageSize?: number; tzOffset?: number } = {};
+  let body: { pageToken?: string; accountIndex?: number; pageSize?: number; tzOffset?: number; accountEmail?: string } = {};
   try {
     const text = await request.text();
     if (text.trim()) {
@@ -56,6 +56,7 @@ export async function POST(request: NextRequest) {
   }
 
   const tzOffset = clampTzOffset(body.tzOffset);
+  const onlyAccountEmail = typeof body.accountEmail === "string" ? body.accountEmail.trim().toLowerCase() : "";
 
   const requestedPageToken =
     typeof body.pageToken === "string" && SAFE_PAGE_TOKEN.test(body.pageToken.trim())
@@ -65,12 +66,16 @@ export async function POST(request: NextRequest) {
 
   try {
     const sql = getSql();
-    const accounts = (await sql`
+    const allAccounts = (await sql`
       SELECT id, email, refresh_token_encrypted
       FROM google_accounts
       WHERE user_id = ${user.id} AND enabled = TRUE
       ORDER BY id ASC
     `) as Array<{ id: number; email: string; refresh_token_encrypted: string | null }>;
+
+    const accounts = onlyAccountEmail
+      ? allAccounts.filter((a) => a.email.toLowerCase() === onlyAccountEmail)
+      : allAccounts;
 
     if (accounts.length === 0) {
       return jsonNoStore({

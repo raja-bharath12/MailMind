@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAppOrigin, getOAuthStateCookieName } from "@/lib/auth";
+import { getAppOrigin, getOAuthStateCookieName, getServerSessionUser } from "@/lib/auth";
 import { createPkceChallenge, encryptOAuthTransaction, randomBase64Url } from "@/lib/crypto";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { getClientIpHashSource, withNoStore } from "@/lib/security";
@@ -24,8 +24,22 @@ export async function GET(request: NextRequest) {
   // Ensure the OAuth state cookie is set on the exact canonical host that Google redirects back to.
   const requestHost = request.headers.get("x-forwarded-host") || request.headers.get("host") || request.nextUrl.host;
   const canonicalHost = new URL(origin).host;
+  const modeParam = request.nextUrl.searchParams.get("mode") === "link" ? "link" : "signin";
+  const loginHint = (request.nextUrl.searchParams.get("hint") ?? "").trim().slice(0, 120);
   if (requestHost && canonicalHost && requestHost !== canonicalHost) {
-    return withNoStore(NextResponse.redirect(`${origin}/api/auth/google`));
+    const nextUrl = new URL(`${origin}/api/auth/google`);
+    if (modeParam === "link") nextUrl.searchParams.set("mode", "link");
+    if (loginHint) nextUrl.searchParams.set("hint", loginHint);
+    return withNoStore(NextResponse.redirect(nextUrl.toString()));
+  }
+
+  let ownerUserId: string | null = null;
+  if (modeParam === "link") {
+    const currentUser = await getServerSessionUser();
+    if (!currentUser) {
+      return withNoStore(NextResponse.redirect(`${origin}/?authError=invalid_state`));
+    }
+    ownerUserId = currentUser.id;
   }
 
   const redirectUri = `${origin}/api/auth/callback/google`;
@@ -36,7 +50,14 @@ export async function GET(request: NextRequest) {
   const isHttps = origin.startsWith("https://");
 
   const txPayload = encryptOAuthTransaction(
-    JSON.stringify({ state, codeVerifier, nonce, exp: Date.now() + 10 * 60 * 1000 })
+    JSON.stringify({
+      state,
+      codeVerifier,
+      nonce,
+      mode: modeParam,
+      ownerUserId,
+      exp: Date.now() + 10 * 60 * 1000
+    })
   );
 
   const params = new URLSearchParams({
@@ -45,13 +66,16 @@ export async function GET(request: NextRequest) {
     response_type: "code",
     scope: "openid email profile https://www.googleapis.com/auth/gmail.readonly",
     access_type: "offline",
-    prompt: "consent",
+    prompt: modeParam === "link" ? "select_account consent" : "consent",
     include_granted_scopes: "true",
     code_challenge: codeChallenge,
     code_challenge_method: "S256",
     nonce,
     state
   });
+  if (loginHint && loginHint.includes("@")) {
+    params.set("login_hint", loginHint);
+  }
 
   const response = NextResponse.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
   response.cookies.set(getOAuthStateCookieName(isHttps), txPayload, {

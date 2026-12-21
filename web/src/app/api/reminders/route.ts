@@ -53,6 +53,8 @@ export async function GET(request: NextRequest) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
   const tzOffset = clampTzOffset(request.nextUrl.searchParams.get("tzOffset"));
+  const selectedAccount = (request.nextUrl.searchParams.get("account") ?? "").trim().toLowerCase();
+  const isPrimaryAccount = !selectedAccount || selectedAccount === user.email.toLowerCase();
   const now = Date.now();
   const sql = getSql();
   const rows = (await sql`
@@ -65,6 +67,13 @@ export async function GET(request: NextRequest) {
   const reminders = rows
     .map(mapRow)
     .filter((r) => {
+      if (selectedAccount) {
+        if (r.sourceType === "EMAIL") {
+          if (r.sourceId.toLowerCase() !== selectedAccount) return false;
+        } else if (!isPrimaryAccount) {
+          return false;
+        }
+      }
       if (r.status === "DONE") return true;
       const group = getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence);
       return shouldKeepActiveReminder(group, r.deadlineMillis, now, tzOffset);

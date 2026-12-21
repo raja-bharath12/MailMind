@@ -10,15 +10,29 @@ export async function GET(request: NextRequest) {
   if (!user) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
+  const selectedAccount = (request.nextUrl.searchParams.get("account") ?? "").trim().toLowerCase();
+  const isPrimaryAccount = !selectedAccount || selectedAccount === user.email.toLowerCase();
   const sql = getSql();
   const rows = (await sql`
-    SELECT * FROM notifications
-    WHERE user_id = ${user.id}
-    ORDER BY fired_at_millis DESC
-    LIMIT 100
+    SELECT n.*, r.source_id AS linked_source_id, r.source_type AS linked_source_type
+    FROM notifications n
+    LEFT JOIN reminders r ON r.id = n.reminder_id AND r.user_id = n.user_id
+    WHERE n.user_id = ${user.id}
+    ORDER BY n.fired_at_millis DESC
+    LIMIT 150
   `) as Record<string, unknown>[];
 
-  const notifications: NotificationDTO[] = rows.map((r) => ({
+  const filtered = rows.filter((r) => {
+    if (!selectedAccount) return true;
+    const srcType = String(r.linked_source_type ?? r.source_type ?? "");
+    const srcId = String(r.linked_source_id ?? "").toLowerCase();
+    if (srcType === "EMAIL") {
+      return !srcId || srcId === selectedAccount;
+    }
+    return isPrimaryAccount;
+  }).slice(0, 100);
+
+  const notifications: NotificationDTO[] = filtered.map((r) => ({
     id: Number(r.id),
     reminderId: r.reminder_id === null ? null : Number(r.reminder_id),
     kind: String(r.kind) as AlertKind,

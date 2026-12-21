@@ -12,11 +12,27 @@ export async function GET(request: NextRequest) {
     return jsonNoStore({ error: "Database not configured" }, { status: 503 });
   }
   const sql = getSql();
-  const accounts = await sql`
-    SELECT id, email, display_name, enabled, needs_reconnect, last_sync_millis
+  const accounts = (await sql`
+    SELECT id, email, display_name, color, enabled, needs_reconnect, last_sync_millis
     FROM google_accounts
     WHERE user_id = ${user.id}
     ORDER BY id ASC
-  `;
-  return jsonNoStore({ user, accounts });
+  `) as Array<{
+    id: number;
+    email: string;
+    display_name: string;
+    color: number;
+    enabled: boolean;
+    needs_reconnect: boolean;
+    last_sync_millis: string | number;
+  }>;
+  return jsonNoStore({
+    user,
+    accounts: accounts.map((a) => ({
+      ...a,
+      id: Number(a.id),
+      color: Number(a.color ?? 0x3b5bdb),
+      is_primary: a.email.toLowerCase() === user.email.toLowerCase()
+    }))
+  });
 }
