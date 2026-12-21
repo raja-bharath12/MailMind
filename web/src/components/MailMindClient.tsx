@@ -41,6 +41,21 @@ interface MailAccountOption {
   displayName: string;
 }
 
+interface MailDetailState {
+  open: boolean;
+  loading: boolean;
+  error: string | null;
+  subject: string;
+  sender: string;
+  to: string;
+  receivedAtMillis: number;
+  body: string;
+  messageCount: number;
+  gmailThreadUrl: string | null;
+  gmailExactUrl: string | null;
+  reminderId?: number;
+}
+
 interface WorkDoneResponse {
   range: "day" | "month" | "year";
   value: string;
@@ -200,6 +215,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [mailLoading, setMailLoading] = useState(false);
   const [mailError, setMailError] = useState<string | null>(null);
   const [mailLoadedOnce, setMailLoadedOnce] = useState(false);
+  const [mailDetail, setMailDetail] = useState<MailDetailState | null>(null);
   const [syncResume, setSyncResume] = useState<{ accountIndex: number; pageToken: string | null } | null>(null);
 
   // Add reminder form state
@@ -291,6 +307,76 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       }
     }
   }, []);
+
+  const openMailViewer = useCallback(
+    async (sourceType: string, sourceId: string, externalId: string, fallbackTitle: string, reminderId?: number) => {
+      const fallbackUrl = getGmailUrl(sourceType, sourceId, externalId);
+      if (sourceType !== "EMAIL" || !fallbackUrl) return;
+
+      setMailDetail({
+        open: true,
+        loading: true,
+        error: null,
+        subject: fallbackTitle || "Loading email…",
+        sender: sourceId,
+        to: "",
+        receivedAtMillis: 0,
+        body: "",
+        messageCount: 1,
+        gmailThreadUrl: fallbackUrl,
+        gmailExactUrl: fallbackUrl,
+        reminderId
+      });
+
+      try {
+        const res = await fetch(
+          `/api/mail/${encodeURIComponent(externalId.trim())}?account=${encodeURIComponent(sourceId.trim())}`,
+          { cache: "no-store" }
+        );
+        const data = (await res.json()) as {
+          ok?: boolean;
+          errorCode?: string;
+          mail?: {
+            subject: string;
+            sender: string;
+            to: string;
+            receivedAtMillis: number;
+            body: string;
+            messageCount: number;
+            gmailThreadUrl: string;
+            gmailExactUrl: string;
+          };
+        };
+        if (res.ok && data.ok && data.mail) {
+          setMailDetail({
+            open: true,
+            loading: false,
+            error: null,
+            subject: data.mail.subject,
+            sender: data.mail.sender,
+            to: data.mail.to,
+            receivedAtMillis: data.mail.receivedAtMillis,
+            body: data.mail.body,
+            messageCount: data.mail.messageCount,
+            gmailThreadUrl: data.mail.gmailThreadUrl,
+            gmailExactUrl: data.mail.gmailExactUrl,
+            reminderId
+          });
+        } else {
+          const msg =
+            data.errorCode === "not_found"
+              ? "This email is no longer in Gmail (it may have been deleted). Your saved reminder quote is still kept."
+              : SYNC_ERROR_COPY[data.errorCode ?? ""] ?? "Could not load this email right now.";
+          setMailDetail((prev) => (prev ? { ...prev, loading: false, error: msg } : null));
+        }
+      } catch {
+        setMailDetail((prev) =>
+          prev ? { ...prev, loading: false, error: "Could not load this email right now." } : null
+        );
+      }
+    },
+    []
+  );
 
   const loadMail = useCallback(
     async (opts: { reset?: boolean; pageToken?: string | null; q?: string; includeAll?: boolean; accountId?: number } = {}) => {
@@ -815,7 +901,13 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             </>
           )}
           {mailUrl && (
-            <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void openMailViewer(r.sourceType, r.sourceId, r.externalId, r.subject || r.title, r.id)}
+            >
+              Go to Mail
+            </button>
           )}
           <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(r.id)}>Remove</button>
         </div>
@@ -1100,9 +1192,13 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                             </button>
                           )}
                           {mailUrl && (
-                            <a className="btn btn-sm push" href={mailUrl} target="_blank" rel="noopener noreferrer">
+                            <button
+                              type="button"
+                              className="btn btn-sm push"
+                              onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
+                            >
                               Go to Mail
-                            </a>
+                            </button>
                           )}
                         </div>
                       </div>
@@ -1165,8 +1261,14 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                             <>
                               <button className="btn btn-wa" onClick={() => void patchReminder(n.reminderId!, "done")}>Yes, Done</button>
                               <button className="btn" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>Snooze 1h</button>
-                              {mailUrl && (
-                                <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+                              {mailUrl && linked && (
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  onClick={() => void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id)}
+                                >
+                                  Go to Mail
+                                </button>
                               )}
                               <button className="btn btn-danger-ghost push" onClick={() => void removeReminder(n.reminderId!)}>Remove</button>
                             </>
@@ -1416,16 +1518,17 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                 <div className="wa-toast-actions" onClick={(e) => e.stopPropagation()}>
                   <button className="btn btn-wa btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "done")}>Yes, Done</button>
                   <button className="btn btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "snooze_1h")}>+1h</button>
-                  {mailUrl && (
-                    <a
+                  {mailUrl && linked && (
+                    <button
+                      type="button"
                       className="btn btn-sm"
-                      href={mailUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => setToasts((prev) => prev.filter((x) => x.id !== activeToast.id))}
+                      onClick={() => {
+                        setToasts((prev) => prev.filter((x) => x.id !== activeToast.id));
+                        void openMailViewer(linked.sourceType, linked.sourceId, linked.externalId, linked.subject || linked.title, linked.id);
+                      }}
                     >
                       Go to Mail
-                    </a>
+                    </button>
                   )}
                   <button className="btn btn-danger-ghost btn-sm push" onClick={() => void removeReminder(activeToast.reminderId!)}>Remove</button>
                 </div>
@@ -1455,6 +1558,82 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           </div>
         );
       })()}
+
+      {/* Instant in-app email reader modal (fetched live, never stored in DB) */}
+      {mailDetail && mailDetail.open && (
+        <div className="modal-backdrop" onClick={() => setMailDetail(null)}>
+          <div className="mail-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="mail-modal-head">
+              <h2>{mailDetail.subject}</h2>
+              <button
+                type="button"
+                className="icon-close"
+                aria-label="Close email"
+                onClick={() => setMailDetail(null)}
+              >
+                &times;
+              </button>
+            </div>
+            <div className="mail-modal-meta">
+              <span><strong>From:</strong> {mailDetail.sender}</span>
+              {mailDetail.to && <span><strong>To:</strong> {mailDetail.to}</span>}
+              {mailDetail.receivedAtMillis > 0 && (
+                <span>
+                  <strong>Date:</strong> {fmtDT(mailDetail.receivedAtMillis)}
+                  {mailDetail.messageCount > 1 ? ` · ${mailDetail.messageCount} messages in thread` : ""}
+                </span>
+              )}
+            </div>
+            <div className="mail-modal-body">
+              {mailDetail.loading ? (
+                "Opening email from Gmail…"
+              ) : mailDetail.error ? (
+                mailDetail.error
+              ) : (
+                mailDetail.body || "(Empty email body)"
+              )}
+            </div>
+            <div className="mail-modal-foot">
+              {mailDetail.reminderId && (
+                <button
+                  type="button"
+                  className="btn btn-wa"
+                  onClick={() => {
+                    const id = mailDetail.reminderId!;
+                    setMailDetail(null);
+                    void patchReminder(id, "done");
+                  }}
+                >
+                  Mark Done
+                </button>
+              )}
+              {mailDetail.gmailExactUrl && (
+                <a
+                  className="btn btn-primary"
+                  href={mailDetail.gmailExactUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open in Gmail
+                </a>
+              )}
+              {mailDetail.gmailThreadUrl && mailDetail.gmailThreadUrl !== mailDetail.gmailExactUrl && (
+                <a
+                  className="btn"
+                  href={mailDetail.gmailThreadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open thread
+                </a>
+              )}
+              <button type="button" className="btn push" onClick={() => setMailDetail(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add reminder modal */}
       {addOpen && (

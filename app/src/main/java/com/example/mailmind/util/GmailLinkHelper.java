@@ -15,7 +15,6 @@ import java.util.regex.Pattern;
 public final class GmailLinkHelper {
 
     private static final Pattern SAFE_GMAIL_ID = Pattern.compile("^[a-zA-Z0-9_-]{6,64}$");
-    private static final String GMAIL_PACKAGE = "com.google.android.gm";
 
     private GmailLinkHelper() {
     }
@@ -44,22 +43,15 @@ public final class GmailLinkHelper {
         if (url == null) {
             return false;
         }
-        Uri uri = Uri.parse(url);
-        Intent gmailIntent = new Intent(Intent.ACTION_VIEW, uri)
-                .addCategory(Intent.CATEGORY_BROWSABLE)
-                .setPackage(GMAIL_PACKAGE);
+        // Open directly via browser/app-link handler because com.google.android.gm does not expose
+        // a public native Intent for opening a specific threadId (forcing its package lands on Inbox).
+        Intent browserIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                .addCategory(Intent.CATEGORY_BROWSABLE);
         try {
-            context.startActivity(gmailIntent);
+            context.startActivity(browserIntent);
             return true;
         } catch (ActivityNotFoundException ignored) {
-            Intent browserIntent = new Intent(Intent.ACTION_VIEW, uri)
-                    .addCategory(Intent.CATEGORY_BROWSABLE);
-            try {
-                context.startActivity(browserIntent);
-                return true;
-            } catch (ActivityNotFoundException ignoredAgain) {
-                return false;
-            }
+            return false;
         }
     }
 }

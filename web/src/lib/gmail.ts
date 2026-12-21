@@ -280,3 +280,83 @@ export async function fetchGmailPage(
     resultSizeEstimate: Number(list.resultSizeEstimate ?? messages.length)
   };
 }
+
+export interface GmailFullDetail {
+  threadId: string;
+  messageId: string;
+  rfc822MessageId: string;
+  sender: string;
+  to: string;
+  subject: string;
+  receivedAtMillis: number;
+  labels: string[];
+  body: string;
+  messageCount: number;
+}
+
+const SAFE_GMAIL_ENTITY_ID = /^[a-zA-Z0-9_-]{6,64}$/;
+
+function parseMessageDetail(msg: GmailMessage, messageCount = 1): GmailFullDetail {
+  const headers = msg.payload?.headers ?? [];
+  const headerVal = (name: string) =>
+    headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value?.trim() ?? "";
+
+  const snippet = normalizeWhitespace(decodeHtmlEntities(msg.snippet ?? ""));
+  const plain = findPart(msg.payload, "text/plain");
+  const html = plain ? "" : findPart(msg.payload, "text/html");
+  const rawBody = plain ? decodeHtmlEntities(plain) : (html ? stripHtml(html) : snippet);
+  // Limit display body to 30k chars to keep serverless responses fast and safe.
+  const body = rawBody.length > 30_000 ? `${rawBody.slice(0, 30_000)}\n\n…(truncated — click Open in Gmail for full message)` : rawBody;
+  const internalDate = Number(msg.internalDate ?? "0");
+  return {
+    threadId: (msg.threadId || msg.id).trim(),
+    messageId: msg.id,
+    rfc822MessageId: headerVal("Message-ID") || headerVal("Message-Id"),
+    sender: headerVal("From"),
+    to: headerVal("To"),
+    subject: headerVal("Subject") || "(No subject)",
+    receivedAtMillis: internalDate > 0 ? internalDate : Date.now(),
+    labels: msg.labelIds ?? [],
+    body,
+    messageCount
+  };
+}
+
+// Fetches the exact Gmail thread (or falls back to single message ID) on demand.
+// Full email text is returned directly to the authenticated user over no-store HTTPS and never saved to DB.
+export async function fetchGmailThreadOrMessage(
+  accessToken: string,
+  id: string
+): Promise<GmailFullDetail | null> {
+  const cleanId = id.trim();
+  if (!SAFE_GMAIL_ENTITY_ID.test(cleanId)) {
+    return null;
+  }
+  try {
+    const threadUrl = `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(cleanId)}?format=full`;
+    const thread = await gmailFetchWithBackoff<{ id?: string; messages?: GmailMessage[] }>(threadUrl, accessToken);
+    const msgs = thread.messages ?? [];
+    if (msgs.length > 0) {
+      // Pick the latest message in the thread for immediate context (full history via Open in Gmail).
+      const latest = msgs[msgs.length - 1];
+      return parseMessageDetail(latest, msgs.length);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    if (!message.includes("GMAIL_HTTP_404")) {
+      throw err;
+    }
+  }
+
+  try {
+    const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(cleanId)}?format=full`;
+    const msg = await gmailFetchWithBackoff<GmailMessage>(msgUrl, accessToken);
+    return parseMessageDetail(msg, 1);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    if (message.includes("GMAIL_HTTP_404")) {
+      return null;
+    }
+    throw err;
+  }
+}
