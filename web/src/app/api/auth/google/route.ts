@@ -3,12 +3,13 @@ import { getAppOrigin, OAUTH_STATE_COOKIE_NAME } from "@/lib/auth";
 import { randomStateToken } from "@/lib/crypto";
 
 export async function GET(request: NextRequest) {
+  const origin = getAppOrigin(request);
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
-  if (!clientId) {
-    return NextResponse.json({ error: "GOOGLE_CLIENT_ID is not configured" }, { status: 500 });
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    return NextResponse.redirect(`${origin}/?authError=server_config`);
   }
 
-  const origin = getAppOrigin(request);
   const redirectUri = `${origin}/api/auth/callback/google`;
   const state = randomStateToken();
 
