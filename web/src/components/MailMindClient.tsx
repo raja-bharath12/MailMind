@@ -142,8 +142,16 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     if (!res.ok) return;
     const data = (await res.json()) as { triggered: NotificationDTO[] };
     if (data.triggered.length > 0) {
-      setToasts((prev) => [...data.triggered, ...prev].slice(0, 4));
-      setNotifications((prev) => [...data.triggered, ...prev]);
+      setToasts((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        const fresh = data.triggered.filter((x) => !seen.has(x.id));
+        return [...fresh, ...prev].slice(0, 20);
+      });
+      setNotifications((prev) => {
+        const seen = new Set(prev.map((x) => x.id));
+        const fresh = data.triggered.filter((x) => !seen.has(x.id));
+        return [...fresh, ...prev];
+      });
       if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
         for (const n of data.triggered) {
           const titleText = `MailMind · ${n.title}`;
@@ -398,6 +406,18 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
   const visibleReminders = reminders.filter((r) => bucketOf(r, now) === tab);
   const reminderById = new Map(reminders.map((r) => [r.id, r]));
+  const firstNonEmptyBucket: ReminderBucket | null =
+    counts.today > 0
+      ? "today"
+      : counts.week > 0
+        ? "week"
+        : counts.overdue > 0
+          ? "overdue"
+          : counts.later > 0
+            ? "later"
+            : null;
+  const activeToast = toasts[0] ?? null;
+  const extraToastCount = Math.max(0, toasts.length - 1);
 
   return (
     <div className="app">
@@ -540,16 +560,23 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             <div className="cards-grid">
               {visibleReminders.length === 0 ? (
                 <div className="empty">
-                  <h3>{syncing ? "Checking your Gmail…" : "You\u2019re all caught up"}</h3>
+                  <h3>{syncing ? "Checking your Gmail…" : firstNonEmptyBucket && firstNonEmptyBucket !== tab ? `Nothing in ${tabTitle[tab]}` : "You\u2019re all caught up"}</h3>
                   <p>
                     {syncing
                       ? "Scanning your recent emails for upcoming deadlines."
-                      : lastSyncedAt > 0
-                        ? `Last synced ${fmtDT(lastSyncedAt)}. Check Overdue, Later, or add a reminder.`
-                        : "Sync your Gmail account or add a reminder manually."}
+                      : firstNonEmptyBucket && firstNonEmptyBucket !== tab
+                        ? `You have ${counts[firstNonEmptyBucket]} item${counts[firstNonEmptyBucket] === 1 ? "" : "s"} in ${tabTitle[firstNonEmptyBucket]}${lastSyncedAt > 0 ? ` · last synced ${fmtDT(lastSyncedAt)}` : ""}.`
+                        : lastSyncedAt > 0
+                          ? `Last synced ${fmtDT(lastSyncedAt)}. Check Overdue, Later, or add a reminder.`
+                          : "Sync your Gmail account or add a reminder manually."}
                   </p>
                   <div className="empty-actions">
-                    <button className="btn btn-primary" onClick={() => void syncGmail()} disabled={syncing}>
+                    {firstNonEmptyBucket && firstNonEmptyBucket !== tab && (
+                      <button className="btn btn-primary" onClick={() => setTab(firstNonEmptyBucket)}>
+                        View {tabTitle[firstNonEmptyBucket]} ({counts[firstNonEmptyBucket]})
+                      </button>
+                    )}
+                    <button className={`btn ${firstNonEmptyBucket && firstNonEmptyBucket !== tab ? "" : "btn-primary"}`} onClick={() => void syncGmail()} disabled={syncing}>
                       {syncing ? "Syncing…" : "Sync Gmail"}
                     </button>
                     <button className="btn" onClick={() => setAddOpen(true)}>+ Set Reminder</button>
@@ -723,37 +750,81 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         </>
       )}
 
-      {/* WhatsApp-style alert toasts */}
-      {toasts.length > 0 && (
-        <div className="wa-stack">
-          {toasts.map((t) => {
-            const linked = t.reminderId ? reminderById.get(t.reminderId) : undefined;
-            const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
-            return (
+      {/* Single compact, dismissible heads-up toast + summary count (never buries the dashboard) */}
+      {activeToast && (() => {
+        const linked = activeToast.reminderId ? reminderById.get(activeToast.reminderId) : undefined;
+        const mailUrl = linked ? getGmailUrl(linked.sourceType, linked.sourceId, linked.externalId) : null;
+        return (
+          <div className="wa-stack" role="status" aria-live="polite">
             <div
-              key={t.id}
               className="wa-toast"
-              onClick={() => { if (t.reminderId) setPendingFocusId(t.reminderId); }}
-              style={{ cursor: t.reminderId ? "pointer" : "default" }}
+              onClick={() => {
+                if (activeToast.reminderId) setPendingFocusId(activeToast.reminderId);
+                setToasts((prev) => prev.filter((x) => x.id !== activeToast.id));
+              }}
+              style={{ cursor: activeToast.reminderId ? "pointer" : "default" }}
             >
-              <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--wa-green)" }}>MailMind · {t.kind === "FOLLOWUP" ? "Completed?" : t.kind === "MORNING" ? "Morning 6:30 AM" : "Due"}</div>
-              <div style={{ fontWeight: 800, marginTop: 2 }}>{t.title}</div>
-              <div style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 3 }}>{t.message}</div>
-              {t.reminderId && (
-                <div className="card-actions" style={{ borderTop: "none", paddingTop: 8 }} onClick={(e) => e.stopPropagation()}>
-                  <button className="btn btn-wa" onClick={() => void patchReminder(t.reminderId!, "done")}>Yes, Done</button>
-                  <button className="btn" onClick={() => void patchReminder(t.reminderId!, "snooze_1h")}>Not Yet (+1h)</button>
+              <div className="wa-toast-head">
+                <div className="wa-toast-kicker">
+                  MailMind · {activeToast.kind === "FOLLOWUP" ? "Completed?" : activeToast.kind === "MORNING" ? "Morning 6:30 AM" : "Due"}
+                </div>
+                <button
+                  type="button"
+                  className="icon-close"
+                  aria-label="Dismiss notification"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setToasts((prev) => prev.filter((x) => x.id !== activeToast.id));
+                  }}
+                >
+                  &times;
+                </button>
+              </div>
+              <div className="wa-toast-title">{activeToast.title}</div>
+              <div className="wa-toast-msg">{activeToast.message}</div>
+              {activeToast.reminderId && (
+                <div className="wa-toast-actions" onClick={(e) => e.stopPropagation()}>
+                  <button className="btn btn-wa btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "done")}>Yes, Done</button>
+                  <button className="btn btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "snooze_1h")}>+1h</button>
                   {mailUrl && (
-                    <a className="btn" href={mailUrl} target="_blank" rel="noopener noreferrer">Go to Mail</a>
+                    <a
+                      className="btn btn-sm"
+                      href={mailUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setToasts((prev) => prev.filter((x) => x.id !== activeToast.id))}
+                    >
+                      Go to Mail
+                    </a>
                   )}
-                  <button className="btn btn-danger-ghost" onClick={() => void removeReminder(t.reminderId!)}>Remove</button>
+                  <button className="btn btn-danger-ghost btn-sm push" onClick={() => void removeReminder(activeToast.reminderId!)}>Remove</button>
                 </div>
               )}
             </div>
-            );
-          })}
-        </div>
-      )}
+            {extraToastCount > 0 && (
+              <div className="wa-toast-more">
+                <span>+{extraToastCount} more alert{extraToastCount === 1 ? "" : "s"}</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => { setTab("notifications"); setToasts([]); }}
+                  >
+                    View all
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setToasts([])}
+                  >
+                    Dismiss all
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Add reminder modal */}
       {addOpen && (
