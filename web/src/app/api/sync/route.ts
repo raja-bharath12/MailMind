@@ -54,7 +54,7 @@ export async function POST(request: NextRequest) {
     typeof body.pageToken === "string" && SAFE_PAGE_TOKEN.test(body.pageToken.trim())
       ? body.pageToken.trim()
       : null;
-  const pageSize = Math.min(60, Math.max(10, Math.trunc(Number(body.pageSize ?? 50) || 50)));
+  const pageSize = Math.min(50, Math.max(10, Math.trunc(Number(body.pageSize ?? 25) || 25)));
 
   try {
     const sql = getSql();
@@ -191,10 +191,24 @@ export async function POST(request: NextRequest) {
         `;
       } catch (err) {
         const code = classifyError(err);
-        await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
+        // Never mark an account as needing reconnect for transient rate limits or server glitches.
+        const isAuthFailure =
+          code === "token_expired" ||
+          code === "token_refresh_failed" ||
+          code === "gmail_scope_missing" ||
+          code === "gmail_api_forbidden";
+        if (isAuthFailure) {
+          await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
+        }
         failedAccounts.push(account.email);
         errorCodes.push(code);
-        nextPageToken = null;
+        // Preserve cursor on rate limits so the client can resume right where it paused.
+        if (code === "rate_limited") {
+          nextPageToken = requestedPageToken;
+          nextAccountIndex = startIdx;
+        } else {
+          nextPageToken = null;
+        }
       }
     }
 

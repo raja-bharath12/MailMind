@@ -31,10 +31,10 @@ const MONTH_NAMES = "(?:jan|january|feb|february|mar|march|apr|april|may|jun|jun
 
 export function classifyTaskCategory(title: string, body: string): TaskCategory {
   const text = `${title} ${body}`.toLowerCase();
-  if (/fee|payment|invoice|emi|bill|billing|renewal|tuition|overdue|expires|subscription|receipt|statement|premium|recharge|rent|electricity|auto-debit|membership/.test(text)) return "PAYMENT";
-  if (/interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted|hiring|intern/.test(text)) return "INTERVIEW";
-  if (/assessment|quiz|exam|test|assignment|lab|hall ticket|submit|hackathon|coding test/.test(text)) return "ASSESSMENT";
-  if (/meeting|appointment|demo|session|webinar|standup|workshop|event/.test(text)) return "MEETING";
+  if (/\b(fee|payment|invoice|emi|bill|billing|renewal|tuition|overdue|expires|subscription|receipt|statement|premium|recharge|rent|electricity|auto-debit|membership)\b/.test(text)) return "PAYMENT";
+  if (/\b(interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted|hiring|intern|internship)\b/.test(text)) return "INTERVIEW";
+  if (/\b(assessment|quiz|exam|assignment|hall ticket|hackathon|coding test|online test|midterm|final exam)\b/.test(text)) return "ASSESSMENT";
+  if (/\b(meeting|appointment|demo|webinar|standup|workshop)\b/.test(text)) return "MEETING";
   return "IMPORTANT_WORK";
 }
 
@@ -270,9 +270,9 @@ export function extractSenderDisplay(rawFrom: string): string {
   const trimmed = rawFrom.trim();
   const lt = trimmed.indexOf("<");
   if (lt > 0) {
-    return trimmed.slice(0, lt).replace(/^"|"$/g, "").trim() || trimmed;
+    return trimmed.slice(0, lt).replace(/^["']+|["']+$/g, "").trim() || trimmed;
   }
-  return trimmed;
+  return trimmed.replace(/^["']+|["']+$/g, "").trim();
 }
 
 export function computeMorning630Millis(deadlineMillis: number): number {

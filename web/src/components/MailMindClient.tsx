@@ -337,16 +337,19 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     let pageToken: string | null = resume?.pageToken ?? null;
     let hasMore = true;
     let batches = 0;
-    const MAX_BATCHES = 40;
+    const MAX_BATCHES = 10;
 
     setStatusMsg("Analyzing Gmail for deadlines…");
     try {
       while (hasMore && batches < MAX_BATCHES && !stopSyncRef.current) {
+        if (batches > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 650));
+        }
         batches++;
         const res = await fetch("/api/sync", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ accountIndex, pageToken, pageSize: 50 })
+          body: JSON.stringify({ accountIndex, pageToken, pageSize: 25 })
         });
         const d = (await res.json()) as {
           ok?: boolean;
@@ -359,8 +362,19 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           errorCode?: string | null;
         };
 
-        if (!res.ok || d.ok === false) {
+        if (!res.ok || d.ok === false || d.errorCode === "rate_limited") {
           const code = d.errorCode ?? "sync_failed";
+          if (code === "rate_limited") {
+            setSyncResume({
+              accountIndex: d.nextAccountIndex ?? accountIndex,
+              pageToken: d.nextPageToken ?? pageToken
+            });
+            setSyncErrorCode("rate_limited");
+            setSyncError("Gmail paused briefly (rate limit). Wait ~30 seconds, then tap Continue sync.");
+            setStatusMsg("");
+            await loadAll();
+            return;
+          }
           setSyncErrorCode(code);
           setSyncError(SYNC_ERROR_COPY[code] ?? SYNC_ERROR_COPY.sync_failed);
           if (
@@ -855,7 +869,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                 {(needsReconnect || syncErrorCode === "gmail_api_forbidden" || syncErrorCode === "gmail_scope_missing") && (
                   <a className="btn btn-primary" href="/api/auth/google">Reconnect</a>
                 )}
-                <button className="btn" onClick={() => void syncGmail()} disabled={syncing}>Retry</button>
+                {syncErrorCode === "rate_limited" && syncResume ? (
+                  <button className="btn btn-primary" onClick={() => void syncGmail(syncResume)} disabled={syncing}>Continue sync</button>
+                ) : (
+                  <button className="btn" onClick={() => void syncGmail()} disabled={syncing}>Retry</button>
+                )}
               </div>
             </div>
           )}
