@@ -75,6 +75,7 @@ interface MailDetailState {
   to: string;
   receivedAtMillis: number;
   body: string;
+  htmlBody: string | null;
   messageCount: number;
   gmailThreadUrl: string | null;
   gmailExactUrl: string | null;
@@ -255,6 +256,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [mailError, setMailError] = useState<string | null>(null);
   const [mailLoadedOnce, setMailLoadedOnce] = useState(false);
   const [mailDetail, setMailDetail] = useState<MailDetailState | null>(null);
+  const [mailViewMode, setMailViewMode] = useState<"html" | "text">("html");
   const [syncResume, setSyncResume] = useState<{ accountIndex: number; pageToken: string | null } | null>(null);
 
   // Add reminder form state
@@ -418,6 +420,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       const fallbackUrl = getGmailUrl(sourceType, sourceId, externalId);
       if (sourceType !== "EMAIL" || !fallbackUrl) return;
 
+      setMailViewMode("html");
       setMailDetail({
         open: true,
         loading: true,
@@ -427,6 +430,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         to: "",
         receivedAtMillis: 0,
         body: "",
+        htmlBody: null,
         messageCount: 1,
         gmailThreadUrl: fallbackUrl,
         gmailExactUrl: fallbackUrl,
@@ -447,6 +451,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             to: string;
             receivedAtMillis: number;
             body: string;
+            htmlBody?: string | null;
             messageCount: number;
             gmailThreadUrl: string;
             gmailExactUrl: string;
@@ -462,11 +467,13 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             to: data.mail.to,
             receivedAtMillis: data.mail.receivedAtMillis,
             body: data.mail.body,
+            htmlBody: data.mail.htmlBody ?? null,
             messageCount: data.mail.messageCount,
             gmailThreadUrl: data.mail.gmailThreadUrl,
             gmailExactUrl: data.mail.gmailExactUrl,
             reminderId
           });
+          setMailViewMode(data.mail.htmlBody ? "html" : "text");
         } else {
           const msg =
             data.errorCode === "not_found"
@@ -2017,16 +2024,33 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                 </span>
               )}
             </div>
-            <div className="mail-modal-body">
+            <div className="mail-modal-body html-mode" style={mailDetail.loading || mailDetail.error || !mailDetail.htmlBody || mailViewMode === "text" ? { padding: "18px 20px", overflowY: "auto", background: "var(--surface)" } : undefined}>
               {mailDetail.loading ? (
                 "Opening email from Gmail…"
               ) : mailDetail.error ? (
                 mailDetail.error
+              ) : mailDetail.htmlBody && mailViewMode === "html" ? (
+                <iframe
+                  className="mail-html-frame"
+                  title={mailDetail.subject}
+                  sandbox="allow-popups allow-popups-to-escape-sandbox"
+                  referrerPolicy="no-referrer"
+                  srcDoc={mailDetail.htmlBody}
+                />
               ) : (
                 mailDetail.body || "(Empty email body)"
               )}
             </div>
             <div className="mail-modal-foot">
+              {mailDetail.htmlBody && !mailDetail.loading && !mailDetail.error && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setMailViewMode((m) => (m === "html" ? "text" : "html"))}
+                >
+                  {mailViewMode === "html" ? "Plain text" : "Styled view"}
+                </button>
+              )}
               {mailDetail.reminderId && (
                 <button
                   type="button"

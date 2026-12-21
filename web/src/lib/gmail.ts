@@ -293,6 +293,56 @@ export async function fetchGmailPage(
   };
 }
 
+function stripLeakedCss(text: string): string {
+  let out = text;
+  // Remove leading/trailing @media blocks and nested CSS rules sometimes dumped into text/plain fallbacks (e.g. Knock/Vercel).
+  out = out.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/gi, " ");
+  out = out.replace(/(?:^|\n)\s*(?::root|[.#][a-zA-Z0-9_-]+|[a-z]+\.[a-zA-Z0-9_-]+|html|body|ul|ol|li|pre|code|td|th|tr|table|h[1-6]|p|a)(?:\s*,\s*[^{}\n]+)*\s*\{[^{}]*\}/g, "\n");
+  // Drop leftover lines that look purely like CSS declarations or selector braces.
+  const lines = out.split(/\r?\n/);
+  const cleaned: string[] = [];
+  let inCssBlock = false;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!inCssBlock && /^(?::root|@media|@keyframes|@[a-z-]+|[.#][a-zA-Z0-9_-]+|td\[|a\.|code\.)/i.test(t) && t.includes("{")) {
+      inCssBlock = !t.includes("}");
+      continue;
+    }
+    if (inCssBlock) {
+      if (t.includes("}")) inCssBlock = false;
+      continue;
+    }
+    if (/^\s*[\w-]+\s*:\s*[^;]+;\s*(?:\})?$/.test(t) && !/^https?:/i.test(t) && !/^(location|time|browser|ip|from|to|date|subject):/i.test(t)) {
+      continue;
+    }
+    cleaned.push(line);
+  }
+  return cleaned.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function sanitizeEmailHtml(rawHtml: string): string {
+  let html = rawHtml
+    .replace(/<(script|iframe|object|embed|applet|frame|frameset|form|input|button|textarea|select|meta|link|base|noscript|svg|math)[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<(script|iframe|object|embed|applet|frame|frameset|form|input|button|textarea|select|meta|link|base|noscript|svg|math)[^>]*\/?>/gi, "")
+    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/\s+(href|src|action|formaction|xlink:href)\s*=\s*("|\')\s*(javascript|vbscript|data\s*:\s*text\/html)[^"']*\2/gi, "")
+    .replace(/\s+(href|src|action|formaction)\s*=\s*(javascript|vbscript):[^\s>]*/gi, "");
+
+  // Ensure external links always open safely in a new tab.
+  html = html.replace(/<a\b(?![^>]*\btarget=)/gi, '<a target="_blank" rel="noopener noreferrer" ');
+  // Cap HTML payload size for fast rendering.
+  if (html.length > 250_000) {
+    html = html.slice(0, 250_000);
+  }
+
+  const innerCsp =
+    "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; font-src https: data:; base-uri 'none'; form-action 'none';";
+  const baseCss =
+    "body{margin:0;padding:18px 20px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.5;color:#171717;background:#ffffff;word-wrap:break-word;}img{max-width:100%;height:auto;}table{max-width:100%;}pre{white-space:pre-wrap;overflow-x:auto;}a{color:#2563eb;}";
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${innerCsp}"><base target="_blank"><style>${baseCss}</style></head><body>${html}</body></html>`;
+}
+
 export interface GmailFullDetail {
   threadId: string;
   messageId: string;
@@ -303,6 +353,7 @@ export interface GmailFullDetail {
   receivedAtMillis: number;
   labels: string[];
   body: string;
+  htmlBody: string | null;
   messageCount: number;
 }
 
@@ -315,10 +366,12 @@ function parseMessageDetail(msg: GmailMessage, messageCount = 1): GmailFullDetai
 
   const snippet = normalizeWhitespace(decodeHtmlEntities(msg.snippet ?? ""));
   const plain = findPart(msg.payload, "text/plain");
-  const html = plain ? "" : findPart(msg.payload, "text/html");
-  const rawBody = plain ? decodeHtmlEntities(plain) : (html ? stripHtml(html) : snippet);
-  // Limit display body to 30k chars to keep serverless responses fast and safe.
+  const rawHtml = findPart(msg.payload, "text/html");
+  const cleanedPlain = plain ? stripLeakedCss(decodeHtmlEntities(plain)) : "";
+  const strippedHtml = rawHtml ? stripHtml(rawHtml) : "";
+  const rawBody = cleanedPlain || strippedHtml || snippet;
   const body = rawBody.length > 30_000 ? `${rawBody.slice(0, 30_000)}\n\n…(truncated — click Open in Gmail for full message)` : rawBody;
+  const htmlBody = rawHtml ? sanitizeEmailHtml(rawHtml) : null;
   const internalDate = Number(msg.internalDate ?? "0");
   return {
     threadId: (msg.threadId || msg.id).trim(),
@@ -330,6 +383,7 @@ function parseMessageDetail(msg: GmailMessage, messageCount = 1): GmailFullDetai
     receivedAtMillis: internalDate > 0 ? internalDate : Date.now(),
     labels: msg.labelIds ?? [],
     body,
+    htmlBody,
     messageCount
   };
 }
