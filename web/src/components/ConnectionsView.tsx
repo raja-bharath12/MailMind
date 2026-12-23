@@ -200,17 +200,23 @@ export default function ConnectionsView({
 
       <div className="v2-card">
         <div className="v2-card-head">
-          <h3>Android phone &amp; SMS sources</h3>
+          <h3>Phone number &amp; SMS</h3>
+          <span className="tag src">Android on-device</span>
         </div>
         <p className="v2-empty-sm" style={{ marginBottom: 10 }}>
-          MailMind&apos;s Android app can extract deadlines from user-selected app notifications (including SMS) and from
-          &ldquo;Share to MailMind&rdquo; — filtered entirely on-device so OTPs and full messages never leave your phone.
+          No phone-number OTP login is needed to sync SMS on Android. Your phone reads your SIM inbox locally
+          (<code>READ_SMS</code> &amp; <code>RECEIVE_SMS</code>) even when the app is closed — OTPs and full messages
+          never leave your phone or touch this database.
         </p>
         <ul className="conn-steps">
-          <li>Install the MailMind Android app and sign in with the same Google account.</li>
-          <li>Open <strong>Sources</strong> inside the Android app to pick which apps MailMind may listen to.</li>
-          <li>Enable <strong>Cloud sync consent</strong> only if you want extracted tasks synced to this dashboard.</li>
+          <li>Install MailMind Android <strong>v2.2.0</strong> and sign in with Google.</li>
+          <li>Open <strong>Avatar &rarr; Sources &amp; connections</strong> inside the app.</li>
+          <li>Tap <strong>Scan SMS inbox (last 30 days)</strong> and allow SMS permission for instant + 15-minute background sync.</li>
         </ul>
+        <p className="v2-empty-sm" style={{ marginTop: 10 }}>
+          Web browsers and iPhones cannot read SMS directly — even with phone-number login.
+          Phone-number OTP sign-in (replacing/joining Google Sign-In) requires configuring Firebase Phone Auth or Twilio Verify.
+        </p>
       </div>
 
       <div className="v2-card">

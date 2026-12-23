@@ -113,6 +113,28 @@ public class ConnectionsActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         updateListenerStatus();
+        updateSmsPermissionStatus();
+    }
+
+    private void updateSmsPermissionStatus() {
+        boolean hasRead = SmsInboxScanner.hasPermission(this);
+        boolean hasReceive = checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED;
+        if (hasRead && hasReceive) {
+            binding.smsScanStatusText.setText(
+                    "SMS connected (no phone login needed): instant background detection + 15-min offline catch-up active. OTPs and full SMS stay off the server."
+            );
+            binding.scanSmsInboxButton.setText("Re-scan SMS inbox (last 30 days)");
+        } else if (hasRead) {
+            binding.smsScanStatusText.setText(
+                    "SMS inbox scan allowed. Tap below to also allow instant closed-app SMS detection."
+            );
+            binding.scanSmsInboxButton.setText("Enable instant SMS sync & scan");
+        } else {
+            binding.smsScanStatusText.setText(
+                    "Not connected yet. Tap below to allow SMS permission (no phone-number login needed — OTPs and full SMS stay on your phone)."
+            );
+            binding.scanSmsInboxButton.setText("Connect SMS & scan (last 30 days)");
+        }
     }
 
     private void runSmsInboxScan() {
