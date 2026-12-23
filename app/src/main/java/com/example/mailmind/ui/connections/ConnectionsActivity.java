@@ -82,6 +82,19 @@ public class ConnectionsActivity extends AppCompatActivity {
 
         binding.appVersionText.setText("MailMind v" + BuildConfig.VERSION_NAME);
 
+        if (!BuildConfig.SMS_FEATURES_ENABLED) {
+            binding.smsScanStatusText.setText(
+                    "This browser-download build keeps Gmail sync, Share-to-MailMind, Reply, reminders, and alarms active without SMS or Notification Access permissions so Android installs cleanly without Google Play Protect blocks."
+            );
+            binding.scanSmsInboxButton.setVisibility(android.view.View.GONE);
+            binding.notifDivider.setVisibility(android.view.View.GONE);
+            binding.notifStatusText.setVisibility(android.view.View.GONE);
+            binding.openNotifSettingsButton.setVisibility(android.view.View.GONE);
+            binding.cloudSyncConsentCheckbox.setVisibility(android.view.View.GONE);
+            binding.allowedAppsCard.setVisibility(android.view.View.GONE);
+            return;
+        }
+
         binding.openNotifSettingsButton.setOnClickListener(v ->
                 startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         );
@@ -108,6 +121,9 @@ public class ConnectionsActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!BuildConfig.SMS_FEATURES_ENABLED) {
+            return;
+        }
         updateListenerStatus();
         updateSmsPermissionStatus();
     }

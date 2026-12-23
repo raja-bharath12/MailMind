@@ -76,8 +76,8 @@ public class MailSyncWorker extends Worker {
     public Result doWork() {
         Context appContext = getApplicationContext();
 
-        // 1. Offline-capable on-device SMS inbox catch-up (runs even when app is closed or offline).
-        if (SmsInboxScanner.hasPermission(appContext)) {
+        // 1. Offline-capable on-device SMS inbox catch-up (enabled in `full` builds only).
+        if (com.example.mailmind.BuildConfig.SMS_FEATURES_ENABLED && SmsInboxScanner.hasPermission(appContext)) {
             SmsInboxScanner.scanLast30Days(appContext, true);
         }
 

@@ -74,6 +74,7 @@
                         android:text="Scan SMS inbox (last 30 days)" />
 
                     <View
+                        android:id="@+id/notifDivider"
                         android:layout_width="match_parent"
                         android:layout_height="1dp"
                         android:layout_marginVertical="14dp"
@@ -118,6 +119,7 @@
 
             <!-- Card 2: Allowed apps -->
             <com.google.android.material.card.MaterialCardView
+                android:id="@+id/allowedAppsCard"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"

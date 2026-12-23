@@ -50,8 +50,8 @@ android {
         applicationId 'com.example.mailmind'
         minSdk 26
         targetSdk 36
-        versionCode 6
-        versionName '2.3.1'
+        versionCode 7
+        versionName '2.3.2'
 
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', "\"${escapedWebClientId}\""
@@ -66,6 +66,18 @@ android {
                 keyAlias keystoreProps.getProperty('keyAlias')
                 keyPassword keystoreProps.getProperty('keyPassword')
             }
+        }
+    }
+
+    flavorDimensions 'distribution'
+    productFlavors {
+        standard {
+            dimension 'distribution'
+            buildConfigField 'boolean', 'SMS_FEATURES_ENABLED', 'false'
+        }
+        full {
+            dimension 'distribution'
+            buildConfigField 'boolean', 'SMS_FEATURES_ENABLED', 'true'
         }
     }
 

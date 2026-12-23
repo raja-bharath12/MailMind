@@ -68,7 +68,7 @@ jobs:
             "$WEB_CLIENT_ID" "$API_URL" > local.properties
 
       - name: Run unit tests & build signed release APK
-        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+        run: ./gradlew testStandardDebugUnitTest assembleStandardRelease --no-daemon
 
       - name: Prepare APK metadata
         id: meta
@@ -76,7 +76,7 @@ jobs:
           VERSION_CODE=$(grep -E 'versionCode\s+[0-9]+' app/build.gradle | head -n1 | grep -oE '[0-9]+')
           VERSION_NAME=$(grep -E "versionName\s+'[^']+'" app/build.gradle | head -n1 | sed -E "s/.*'([^']+)'.*/\1/")
           APK_OUT="MailMind-v${VERSION_NAME}.apk"
-          cp app/build/outputs/apk/release/app-release.apk "$APK_OUT"
+          cp app/build/outputs/apk/standard/release/app-standard-release.apk "$APK_OUT"
           SHA256=$(sha256sum "$APK_OUT" | awk '{print $1}')
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"

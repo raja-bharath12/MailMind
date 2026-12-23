@@ -197,14 +197,13 @@ export default function ConnectionsView({
           <span className="tag src">Android on-device</span>
         </div>
         <p className="v2-empty-sm" style={{ marginBottom: 10 }}>
-          No phone-number OTP login is needed to sync SMS on Android. Your phone reads your SIM inbox locally
-          (<code>READ_SMS</code> &amp; <code>RECEIVE_SMS</code>) even when the app is closed — OTPs and full messages
-          never leave your phone or touch this database.
+          The website Android APK focuses on Gmail sync, Share-to-MailMind, Reply, alarms, and reminders without
+          <code> READ_SMS</code>, <code>RECEIVE_SMS</code>, or Notification Access so Google Play Protect allows direct browser installs cleanly.
         </p>
         <ul className="conn-steps">
-          <li>Install MailMind Android <strong>v2.2.0</strong> and sign in with Google.</li>
-          <li>Open <strong>Avatar &rarr; Sources &amp; connections</strong> inside the app.</li>
-          <li>Tap <strong>Scan SMS inbox (last 30 days)</strong> and allow SMS permission for instant + 15-minute background sync.</li>
+          <li>Tap <strong>Download APK</strong> above to install MailMind Android <strong>v2.3.2</strong>.</li>
+          <li>To track a text message or WhatsApp deadline safely, tap <strong>Share &rarr; MailMind</strong> from that app.</li>
+          <li>For on-device SIM SMS scanning, use the optional <code>full</code> USB/ADB developer build.</li>
         </ul>
         <p className="v2-empty-sm" style={{ marginTop: 10 }}>
           Web browsers and iPhones cannot read SMS directly — even with phone-number login.
