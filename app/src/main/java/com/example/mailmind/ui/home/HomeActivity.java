@@ -186,7 +186,20 @@ public class HomeActivity extends AppCompatActivity {
     }
 
     private void checkForAppUpdate() {
-        com.example.mailmind.update.AppUpdateChecker.checkForUpdateAsync(this, this::showUpdateDialog);
+        com.example.mailmind.update.AppUpdateChecker.checkForUpdateAsync(this, info -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            binding.updateBannerText.setText("Update available (v" + info.versionName + ")");
+            binding.updateBanner.setVisibility(View.VISIBLE);
+            binding.updateBannerAction.setOnClickListener(v -> {
+                binding.updateBanner.setVisibility(View.GONE);
+                showUpdateDialog(info);
+            });
+            binding.updateBannerClose.setOnClickListener(v ->
+                    binding.updateBanner.setVisibility(View.GONE)
+            );
+        });
     }
 
     private void requestNotificationPermissionIfNeeded() {

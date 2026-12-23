@@ -64,69 +64,62 @@ export default function ConnectionsView({
 }) {
   return (
     <section className="connections-grid" aria-label="Connections and settings">
-      <div className="v2-card conn-card-wide">
-        <div className="v2-card-head">
-          <h3>Install app &amp; updates</h3>
-          {appVersionLabel && <span className="tag src">{appVersionLabel}</span>}
-        </div>
-        <p className="v2-empty-sm" style={{ marginBottom: 12 }}>
-          {isStandalone
-            ? "MailMind is installed on this device. Check below anytime for the latest version."
-            : "Install MailMind on your phone Home Screen for faster access and background notifications."}
-        </p>
-        <div className="conn-toolbar" style={{ marginTop: 0 }}>
-          {isStandalone ? (
-            <button type="button" className="btn btn-sm" disabled>
-              App installed
-            </button>
-          ) : (
+      {!isStandalone && (
+        <div className="v2-card conn-card-wide">
+          <div className="v2-card-head">
+            <h3>Install &amp; update</h3>
+          </div>
+          <p className="v2-empty-sm" style={{ marginBottom: 12 }}>
+            Install MailMind on your Home Screen for quick access, or check for the latest browser version.
+          </p>
+          <div className="conn-toolbar" style={{ marginTop: 0 }}>
             <button
               type="button"
               className="btn btn-sm btn-primary"
               style={{ minHeight: 44 }}
               onClick={onInstallApp}
             >
-              {canInstallApp ? "Install MailMind app" : "Install app"}
+              {canInstallApp ? "Install app" : "Install app"}
             </button>
-          )}
-          {updateAvailable ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              style={{ minHeight: 44 }}
-              onClick={onApplyUpdate}
-            >
-              Update now
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ minHeight: 44 }}
-              disabled={checkingUpdate}
-              onClick={onCheckForUpdates}
-            >
-              {checkingUpdate ? "Checking…" : "Check for updates"}
-            </button>
-          )}
-          {androidDownloadUrl && (
-            <a
-              className="btn btn-sm"
-              style={{ minHeight: 44 }}
-              href={androidDownloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Download Android APK{androidVersionName ? ` (${androidVersionName})` : ""}
-            </a>
+            {updateAvailable ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                style={{ minHeight: 44 }}
+                onClick={onApplyUpdate}
+              >
+                Update now
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ minHeight: 44 }}
+                disabled={checkingUpdate}
+                onClick={onCheckForUpdates}
+              >
+                {checkingUpdate ? "Checking…" : "Check for updates"}
+              </button>
+            )}
+            {androidDownloadUrl && (
+              <a
+                className="btn btn-sm"
+                style={{ minHeight: 44 }}
+                href={androidDownloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Download APK{androidVersionName ? ` (${androidVersionName})` : ""}
+              </a>
+            )}
+          </div>
+          {updateStatusText && (
+            <p className="notif-feedback" role="status" style={{ marginTop: 10 }}>
+              {updateStatusText}
+            </p>
           )}
         </div>
-        {updateStatusText && (
-          <p className="notif-feedback" role="status" style={{ marginTop: 10 }}>
-            {updateStatusText}
-          </p>
-        )}
-      </div>
+      )}
 
       <div className="v2-card">
         <div className="v2-card-head">
@@ -266,6 +259,9 @@ export default function ConnectionsView({
           <button type="button" className="btn btn-sm btn-danger-ghost" onClick={onDeleteAccount}>
             Delete account &amp; data
           </button>
+        </div>
+        <div className="conn-version-line">
+          Version: <strong>{appVersionLabel || "v1.0.0"}</strong>
         </div>
       </div>
     </section>

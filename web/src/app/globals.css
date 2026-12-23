@@ -458,6 +458,28 @@ a { color: var(--primary); }
 .consent-actions .btn { width: 100%; min-height: 46px; }
 .consent-foot { margin-top: 12px; text-align: center; font-size: 12px; color: var(--text-muted); }
 
+/* Floating Bottom Update Notification (simple notify + Update + ×) */
+.update-bottom-toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 60;
+  display: flex; align-items: center; gap: 10px;
+  background: var(--nav-active-bg); color: var(--nav-active-fg);
+  padding: 10px 12px 10px 16px; border-radius: 999px;
+  box-shadow: var(--shadow-md); font-size: 13.5px; font-weight: 650;
+  max-width: calc(100vw - 28px);
+}
+.update-bottom-toast .btn-update {
+  min-height: 34px; padding: 0 14px; border: none; border-radius: 999px;
+  background: var(--primary); color: var(--on-primary); font-size: 12.5px; font-weight: 750;
+  cursor: pointer; white-space: nowrap;
+}
+.update-bottom-toast .update-close {
+  width: 30px; height: 30px; border: none; border-radius: 50%;
+  background: transparent; color: var(--nav-active-fg); opacity: 0.8;
+  font-size: 18px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.update-bottom-toast .update-close:hover { opacity: 1; background: rgba(255, 255, 255, 0.14); }
+.conn-version-line { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12.5px; color: var(--text-muted); }
+
 /* Mobile Shortcuts + Bottom Nav (44px+ touch targets!) */
 .v2-mobile-shortcuts { display: none; }
 .v2-bottom-nav { display: none; }
@@ -495,6 +517,10 @@ a { color: var(--primary); }
     display: flex; align-items: center; justify-content: center; white-space: nowrap;
   }
   .v2-bnav-btn.active { background: var(--nav-active-bg); color: var(--nav-active-fg); font-weight: 750; }
+  .update-bottom-toast {
+    left: 14px; right: 14px; bottom: calc(78px + env(safe-area-inset-bottom));
+    justify-content: space-between;
+  }
   .task-row { grid-template-columns: 68px minmax(0, 1fr) auto; gap: 8px; }
   .btn-row-ghost { display: none; }
   .conn-row { grid-template-columns: 34px minmax(0, 1fr); }

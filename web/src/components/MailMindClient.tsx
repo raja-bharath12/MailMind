@@ -1428,27 +1428,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         </div>
 
         {/* Status, Undo, Mute, Error & Reconnect banners */}
-        {updateAvailable && (
-          <div className="sync-banner info" role="status">
-            <span>
-              <strong>New version available!</strong> Update MailMind to get the latest features and fixes.
-            </span>
-            <div className="sync-banner-actions">
-              <button type="button" className="btn btn-sm btn-primary" onClick={applyWebUpdate}>
-                Update now
-              </button>
-              <button
-                type="button"
-                className="icon-close"
-                aria-label="Dismiss update"
-                onClick={() => setUpdateAvailable(null)}
-              >
-                &times;
-              </button>
-            </div>
-          </div>
-        )}
-
         {loadError && (
           <div className="sync-banner error" role="alert">
             <span>{loadError}</span>
@@ -2226,6 +2205,25 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         open={notifSettingsOpen}
         onClose={() => setNotifSettingsOpen(false)}
       />
+
+      {updateAvailable && (
+        <div className="update-bottom-toast" role="status" aria-live="polite">
+          <span>Update available</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button type="button" className="btn-update" onClick={applyWebUpdate}>
+              Update
+            </button>
+            <button
+              type="button"
+              className="update-close"
+              aria-label="Dismiss update notice"
+              onClick={() => setUpdateAvailable(null)}
+            >
+              &times;
+            </button>
+          </div>
+        </div>
+      )}
 
       {whatsNewModal && (
         <div className="modal-backdrop" onClick={() => setWhatsNewModal(null)}>

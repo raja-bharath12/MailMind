@@ -13,8 +13,6 @@ import android.widget.CheckBox;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.annotation.NonNull;
-import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.graphics.Insets;
@@ -25,9 +23,7 @@ import com.example.mailmind.BuildConfig;
 import com.example.mailmind.R;
 import com.example.mailmind.databinding.ActivityConnectionsBinding;
 import com.example.mailmind.source.SmsInboxScanner;
-import com.example.mailmind.update.AppUpdateChecker;
 import com.example.mailmind.util.Constants;
-import com.google.android.material.snackbar.Snackbar;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -84,7 +80,6 @@ public class ConnectionsActivity extends AppCompatActivity {
         prefs = getSharedPreferences(Constants.PREFS_SOURCES, Context.MODE_PRIVATE);
 
         binding.appVersionText.setText("MailMind v" + BuildConfig.VERSION_NAME + " (build " + BuildConfig.VERSION_CODE + ")");
-        binding.checkUpdateButton.setOnClickListener(v -> runManualUpdateCheck());
 
         binding.openNotifSettingsButton.setOnClickListener(v ->
                 startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -162,31 +157,6 @@ public class ConnectionsActivity extends AppCompatActivity {
     protected void onDestroy() {
         executor.shutdownNow();
         super.onDestroy();
-    }
-
-    private void runManualUpdateCheck() {
-        binding.checkUpdateButton.setEnabled(false);
-        binding.updateStatusText.setText("Checking for updates…");
-        AppUpdateChecker.checkForUpdateManual(this, new AppUpdateChecker.ManualUpdateCallback() {
-            @Override
-            public void onUpdateAvailable(@NonNull AppUpdateChecker.UpdateInfo info) {
-                binding.checkUpdateButton.setEnabled(true);
-                binding.updateStatusText.setText("New version available: v" + info.versionName);
-                com.example.mailmind.ui.update.UpdateDialogHelper.showUpdateDialog(ConnectionsActivity.this, info);
-            }
-
-            @Override
-            public void onUpToDate(@NonNull String currentVersionName) {
-                binding.checkUpdateButton.setEnabled(true);
-                binding.updateStatusText.setText("You are on the latest version (v" + currentVersionName + ").");
-            }
-
-            @Override
-            public void onError(@NonNull String message) {
-                binding.checkUpdateButton.setEnabled(true);
-                binding.updateStatusText.setText(message);
-            }
-        });
     }
 
     private void updateListenerStatus() {

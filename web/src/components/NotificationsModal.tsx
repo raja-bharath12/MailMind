@@ -40,7 +40,6 @@ export default function NotificationsModal({
   const [prefs, setPrefs] = useState<NotificationPrefs>(DEFAULT_NOTIFICATION_PREFS);
   const [vapidPublicKey, setVapidPublicKey] = useState<string | null>(null);
   const [webPushConfigured, setWebPushConfigured] = useState<boolean>(false);
-  const [subCount, setSubCount] = useState<number>(0);
   const [permState, setPermState] = useState<string>("default");
   const [activeSub, setActiveSub] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
@@ -65,7 +64,6 @@ export default function NotificationsModal({
       } | null) => {
         if (!d) return;
         if (d.prefs) setPrefs(d.prefs);
-        setSubCount(d.subscriptionCount ?? 0);
         setWebPushConfigured(Boolean(d.webPushConfigured));
         setVapidPublicKey(d.vapidPublicKey ?? null);
       })
@@ -89,7 +87,7 @@ export default function NotificationsModal({
         return;
       }
       if (!webPushConfigured || !vapidPublicKey) {
-        setFeedback("Browser popups enabled. Add VAPID keys on Vercel to receive alerts when this tab is closed.");
+        setFeedback("Notifications enabled.");
         return;
       }
       const reg = await navigator.serviceWorker.ready;
@@ -110,8 +108,7 @@ export default function NotificationsModal({
       });
       if (res.ok) {
         setActiveSub(true);
-        setSubCount((c) => Math.max(1, c));
-        setFeedback("Push notifications enabled! Try Send test notification below.");
+        setFeedback("Notifications turned on.");
       } else {
         setFeedback("Could not register your device right now. Please try again.");
       }
@@ -136,8 +133,7 @@ export default function NotificationsModal({
         body: JSON.stringify({ endpoint })
       });
       setActiveSub(false);
-      setSubCount((c) => Math.max(0, c - 1));
-      setFeedback("Push notifications disabled for this device.");
+      setFeedback("Notifications turned off for this device.");
     } finally {
       setBusy(false);
     }
@@ -193,32 +189,30 @@ export default function NotificationsModal({
               {permState === "denied"
                 ? "Notifications blocked"
                 : activeSub
-                  ? "Push enabled on this device"
-                  : permState === "granted"
-                    ? "Browser permission granted"
-                    : "Not enabled yet"}
+                  ? "Notifications are on"
+                  : "Notifications are off"}
             </strong>
             <p>
               {permState === "denied"
-                ? "Open your browser or phone Settings → Site settings → Notifications → Allow MailMind."
-                : !webPushConfigured
-                  ? "Server VAPID keys are not set yet. Add NEXT_PUBLIC_VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in Vercel for background tray alerts."
-                  : `${subCount} active device${subCount === 1 ? "" : "s"} subscribed. Works even when this tab is closed.`}
+                ? "Allow notifications for MailMind in your browser settings."
+                : activeSub
+                  ? "You will get alerts for upcoming deadlines."
+                  : "Turn on alerts so you don't miss deadlines."}
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
             {!activeSub && permState !== "denied" && (
               <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void enablePush()}>
-                Enable notifications
+                Enable
               </button>
             )}
             {activeSub && (
               <>
                 <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void sendTestPush()}>
-                  Send test notification
+                  Test
                 </button>
                 <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void disablePush()}>
-                  Disable on this device
+                  Turn off
                 </button>
               </>
             )}
