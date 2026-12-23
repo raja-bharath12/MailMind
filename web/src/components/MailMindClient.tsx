@@ -765,8 +765,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           android?: { downloadUrl?: string; latestVersionName?: string };
         };
         const incoming = (data.buildId || "").trim();
+        if (data.version) {
+          setAppVersionLabel(`v${data.version}`);
+        }
         if (incoming) {
-          const label = `v${data.version || "1.0.0"} · ${incoming.slice(0, 7)}`;
+          const label = `v${data.version || "1.0.0"}`;
           setAppVersionLabel(label);
           // Show "What's New" automatically on first load after the web app updates (never spam first-time visitors).
           try {
@@ -1325,7 +1328,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         android?: { downloadUrl?: string; latestVersionName?: string };
       };
       const incoming = (data.buildId || "").trim();
-      if (incoming) setAppVersionLabel(`v${data.version || "1.0.0"} · ${incoming.slice(0, 7)}`);
+      const verLabel = `v${data.version || "1.0.0"}`;
+      setAppVersionLabel(verLabel);
       if (data.android?.downloadUrl?.startsWith("https://")) {
         setAndroidDownloadUrl(data.android.downloadUrl);
         setAndroidVersionName(data.android.latestVersionName || "");
@@ -1334,7 +1338,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         setUpdateAvailable({ buildId: incoming || "sw-update", version: data.version || "new" });
         setUpdateStatusText("New version available! Tap Update now to install.");
       } else {
-        setUpdateStatusText(`You are on the latest version (${incoming ? incoming.slice(0, 7) : data.version || "1.0.0"}).`);
+        setUpdateStatusText(`You are on the latest version (${verLabel}).`);
       }
     } catch {
       setUpdateStatusText("Could not check for updates right now.");

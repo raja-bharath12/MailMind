@@ -79,7 +79,7 @@ public class ConnectionsActivity extends AppCompatActivity {
         binding.toolbar.setNavigationOnClickListener(v -> finish());
         prefs = getSharedPreferences(Constants.PREFS_SOURCES, Context.MODE_PRIVATE);
 
-        binding.appVersionText.setText("MailMind v" + BuildConfig.VERSION_NAME + " (build " + BuildConfig.VERSION_CODE + ")");
+        binding.appVersionText.setText("MailMind v" + BuildConfig.VERSION_NAME);
 
         binding.openNotifSettingsButton.setOnClickListener(v ->
                 startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
