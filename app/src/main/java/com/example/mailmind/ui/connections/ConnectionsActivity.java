@@ -51,11 +51,13 @@ public class ConnectionsActivity extends AppCompatActivity {
     private ActivityConnectionsBinding binding;
     private SharedPreferences prefs;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final ActivityResultLauncher<String> smsPermissionLauncher =
+    private final ActivityResultLauncher<String[]> smsPermissionLauncher =
             registerForActivityResult(
-                    new ActivityResultContracts.RequestPermission(),
-                    granted -> {
-                        if (granted) {
+                    new ActivityResultContracts.RequestMultiplePermissions(),
+                    results -> {
+                        boolean readGranted = Boolean.TRUE.equals(results.get(Manifest.permission.READ_SMS));
+                        if (readGranted) {
+                            com.example.mailmind.work.MailSyncWorker.enqueuePeriodic(this);
                             runSmsInboxScan();
                         } else {
                             binding.smsScanStatusText.setText(
@@ -89,10 +91,11 @@ public class ConnectionsActivity extends AppCompatActivity {
         );
 
         binding.scanSmsInboxButton.setOnClickListener(v -> {
-            if (SmsInboxScanner.hasPermission(this)) {
+            boolean hasReceive = checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED;
+            if (SmsInboxScanner.hasPermission(this) && hasReceive) {
                 runSmsInboxScan();
             } else {
-                smsPermissionLauncher.launch(Manifest.permission.READ_SMS);
+                smsPermissionLauncher.launch(new String[]{Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS});
             }
         });
 

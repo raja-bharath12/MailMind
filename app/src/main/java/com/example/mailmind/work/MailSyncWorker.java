@@ -7,7 +7,6 @@ import android.content.SharedPreferences;
 import androidx.annotation.NonNull;
 import androidx.work.Constraints;
 import androidx.work.ExistingPeriodicWorkPolicy;
-import androidx.work.NetworkType;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 import androidx.work.Worker;
@@ -23,6 +22,7 @@ import com.example.mailmind.data.gmail.GmailClient;
 import com.example.mailmind.data.repo.MailRepository;
 import com.example.mailmind.notify.NotificationDedupStore;
 import com.example.mailmind.notify.NotificationHelper;
+import com.example.mailmind.source.SmsInboxScanner;
 import com.example.mailmind.update.AppUpdateChecker;
 import com.example.mailmind.source.GmailSource;
 import com.example.mailmind.source.RawMessage;
@@ -53,8 +53,9 @@ public class MailSyncWorker extends Worker {
     }
 
     public static void enqueuePeriodic(@NonNull Context context) {
+        // No hard network constraint so offline on-device SMS inbox catch-up runs even without internet.
+        // Gmail sync and update checks check connectivity individually inside doWork().
         Constraints constraints = new Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build();
         PeriodicWorkRequest request = new PeriodicWorkRequest.Builder(
                 MailSyncWorker.class,
@@ -65,7 +66,7 @@ public class MailSyncWorker extends Worker {
                 .build();
         WorkManager.getInstance(context.getApplicationContext()).enqueueUniquePeriodicWork(
                 UNIQUE_WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
         );
     }
@@ -74,10 +75,16 @@ public class MailSyncWorker extends Worker {
     @Override
     public Result doWork() {
         Context appContext = getApplicationContext();
-        if (!MailRepository.isNetworkAvailable(appContext)) {
-            return Result.retry();
+
+        // 1. Offline-capable on-device SMS inbox catch-up (runs even when app is closed or offline).
+        if (SmsInboxScanner.hasPermission(appContext)) {
+            SmsInboxScanner.scanLast30Days(appContext, true);
         }
-        // Check for a newer APK release quietly in the background (posts deduplicated notification once per version).
+
+        if (!MailRepository.isNetworkAvailable(appContext)) {
+            return Result.success();
+        }
+        // 2. Check for a newer APK release quietly in the background (posts deduplicated notification once per version).
         AppUpdateChecker.checkForUpdateSync(appContext);
         GoogleAuthManager authManager = new GoogleAuthManager();
         if (!authManager.isSignedIn(appContext)) {

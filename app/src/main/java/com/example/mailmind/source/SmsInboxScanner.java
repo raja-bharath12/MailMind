@@ -17,7 +17,10 @@ import com.example.mailmind.analysis.TaskTypeClassifier;
 import com.example.mailmind.data.db.AppDatabase;
 import com.example.mailmind.data.db.ReminderDao;
 import com.example.mailmind.data.db.ReminderItem;
+import com.example.mailmind.notify.NotificationDedupStore;
+import com.example.mailmind.notify.NotificationHelper;
 import com.example.mailmind.util.Constants;
+import com.example.mailmind.util.DateUtils;
 import com.example.mailmind.work.ReminderScheduler;
 
 import java.nio.charset.StandardCharsets;
@@ -60,8 +63,106 @@ public final class SmsInboxScanner {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    /**
+     * Processes a single SMS message completely on-device (used by both SmsReceiver
+     * for instant closed-app detection and SmsInboxScanner for 30-day catch-up).
+     * Returns true if a new reminder was saved locally.
+     */
+    public static boolean processSingleSms(
+            @NonNull Context appContext,
+            @NonNull String rawAddress,
+            @NonNull String rawBody,
+            long receivedAt,
+            boolean notifyIfNew
+    ) {
+        if (rawBody.trim().isEmpty() || SourcePrivacyHelper.isOtpOnlyMessage(rawBody)) {
+            return false;
+        }
+        int keywordScore = KeywordRules.score(rawAddress, rawBody);
+        if (keywordScore == KeywordRules.SCORE_NONE) {
+            return false;
+        }
+        DateExtractor dateExtractor = new DateExtractor();
+        DateExtractor.ExtractedDate extracted = dateExtractor.extract("", rawBody, receivedAt);
+        if (extracted == null) {
+            return false;
+        }
+
+        ReminderDao dao = AppDatabase.getInstance(appContext).reminderDao();
+        String safeSender = formatSenderLabel(rawAddress);
+        String redactedSentence = SourcePrivacyHelper.redactSensitive(extracted.sourceSentence);
+        String title = buildCandidateTitle(safeSender, redactedSentence);
+        String category = TaskTypeClassifier.classify(title, redactedSentence);
+        String externalId = buildExternalKey(safeSender, title, extracted.deadlineMillis);
+
+        if (dao.findBySourceKey(Constants.SOURCE_TYPE_SMS, "sms-inbox", externalId) != null) {
+            return false;
+        }
+
+        ZoneId zone = ZoneId.systemDefault();
+        for (ReminderItem existing : dao.getActiveRemindersSync()) {
+            if (SourcePrivacyHelper.isLikelyDuplicate(
+                    existing.title,
+                    existing.deadlineMillis,
+                    title,
+                    extracted.deadlineMillis,
+                    zone
+            )) {
+                return false;
+            }
+        }
+
+        long now = System.currentTimeMillis();
+        PriorityScorer.ScoreResult scored = PriorityScorer.score(extracted.deadlineMillis, now, 10, keywordScore, 0);
+        ReminderItem item = new ReminderItem();
+        item.sourceType = Constants.SOURCE_TYPE_SMS;
+        item.sourceId = "sms-inbox";
+        item.externalId = externalId;
+        item.title = title;
+        item.taskCategory = category;
+        item.sender = safeSender;
+        item.subject = "";
+        item.sourceSentence = redactedSentence;
+        item.deadlineMillis = extracted.deadlineMillis;
+        item.customRemindAtMillis = 0L;
+        item.morningReminderEnabled = true;
+        item.followupCheckEnabled = true;
+        item.priority = scored.priority;
+        item.score = scored.score;
+        item.status = ReminderItem.Status.ACTIVE;
+        item.isUnsure = extracted.isUnsure;
+        item.createdAt = now;
+
+        long insertedId = dao.insertReminder(item);
+        if (insertedId <= 0L) {
+            return false;
+        }
+        item.id = insertedId;
+        ReminderScheduler.scheduleForReminder(appContext, item);
+        if (notifyIfNew
+                && !item.isUnsure
+                && (item.priority == PriorityScorer.Priority.HIGH
+                || item.deadlineMillis - now <= Constants.OFFSET_ONE_DAY_MS)
+                && NotificationDedupStore.markAndCheckFirst(
+                appContext, item.id, Constants.ALERT_KIND_DUE, item.deadlineMillis)) {
+            String dueLabel = DateUtils.formatDeadline(item.deadlineMillis, now);
+            NotificationHelper.showWhatsAppStyleNotification(
+                    appContext,
+                    item,
+                    Constants.ALERT_KIND_DUE,
+                    "New SMS deadline · " + dueLabel
+            );
+        }
+        return true;
+    }
+
     @NonNull
     public static ScanResult scanLast30Days(@NonNull Context context) {
+        return scanLast30Days(context, false);
+    }
+
+    @NonNull
+    public static ScanResult scanLast30Days(@NonNull Context context, boolean notifyNewUrgent) {
         if (!hasPermission(context)) {
             return new ScanResult(0, 0, 0, 0);
         }
@@ -182,6 +283,20 @@ public final class SmsInboxScanner {
                     item.id = insertedId;
                     activeReminders.add(item);
                     ReminderScheduler.scheduleForReminder(appContext, item);
+                    if (notifyNewUrgent
+                            && !item.isUnsure
+                            && (item.priority == PriorityScorer.Priority.HIGH
+                            || item.deadlineMillis - now <= Constants.OFFSET_ONE_DAY_MS)
+                            && NotificationDedupStore.markAndCheckFirst(
+                            appContext, item.id, Constants.ALERT_KIND_DUE, item.deadlineMillis)) {
+                        String dueLabel = DateUtils.formatDeadline(item.deadlineMillis, now);
+                        NotificationHelper.showWhatsAppStyleNotification(
+                                appContext,
+                                item,
+                                Constants.ALERT_KIND_DUE,
+                                "New SMS deadline · " + dueLabel
+                        );
+                    }
                     added++;
                 }
             }
