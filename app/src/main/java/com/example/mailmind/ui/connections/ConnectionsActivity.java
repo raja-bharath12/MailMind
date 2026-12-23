@@ -1,5 +1,6 @@
 package com.example.mailmind.ui.connections;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -10,6 +11,8 @@ import android.provider.Settings;
 import android.widget.CheckBox;
 
 import androidx.activity.EdgeToEdge;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -21,9 +24,13 @@ import androidx.core.view.WindowInsetsCompat;
 import com.example.mailmind.BuildConfig;
 import com.example.mailmind.R;
 import com.example.mailmind.databinding.ActivityConnectionsBinding;
+import com.example.mailmind.source.SmsInboxScanner;
 import com.example.mailmind.update.AppUpdateChecker;
 import com.example.mailmind.util.Constants;
 import com.google.android.material.snackbar.Snackbar;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,6 +50,20 @@ public class ConnectionsActivity extends AppCompatActivity {
 
     private ActivityConnectionsBinding binding;
     private SharedPreferences prefs;
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ActivityResultLauncher<String> smsPermissionLauncher =
+            registerForActivityResult(
+                    new ActivityResultContracts.RequestPermission(),
+                    granted -> {
+                        if (granted) {
+                            runSmsInboxScan();
+                        } else {
+                            binding.smsScanStatusText.setText(
+                                    "SMS permission denied. You can allow it in App Settings, or keep using Notification Access for new SMS."
+                            );
+                        }
+                    }
+            );
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -67,6 +88,14 @@ public class ConnectionsActivity extends AppCompatActivity {
                 startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         );
 
+        binding.scanSmsInboxButton.setOnClickListener(v -> {
+            if (SmsInboxScanner.hasPermission(this)) {
+                runSmsInboxScan();
+            } else {
+                smsPermissionLauncher.launch(Manifest.permission.READ_SMS);
+            }
+        });
+
         binding.cloudSyncConsentCheckbox.setChecked(
                 prefs.getBoolean(Constants.KEY_CLOUD_SYNC_CONSENT, false)
         );
@@ -81,6 +110,33 @@ public class ConnectionsActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         updateListenerStatus();
+    }
+
+    private void runSmsInboxScan() {
+        binding.scanSmsInboxButton.setEnabled(false);
+        binding.smsScanStatusText.setText("Scanning last 30 days of SMS on-device…");
+        executor.execute(() -> {
+            SmsInboxScanner.ScanResult res = SmsInboxScanner.scanLast30Days(getApplicationContext());
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                binding.scanSmsInboxButton.setEnabled(true);
+                binding.smsScanStatusText.setText(
+                        "Scanned " + res.scanned + " SMS · " + res.added + " deadline"
+                                + (res.added == 1 ? "" : "s") + " added · "
+                                + res.skippedOtp + " OTP" + (res.skippedOtp == 1 ? "" : "s") + " ignored"
+                                + (res.skippedDuplicate > 0 ? " · " + res.skippedDuplicate + " already tracked" : "")
+                                + " (stored locally only)."
+                );
+            });
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        executor.shutdownNow();
+        super.onDestroy();
     }
 
     private void runManualUpdateCheck() {

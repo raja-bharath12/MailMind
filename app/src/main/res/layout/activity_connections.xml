@@ -82,6 +82,32 @@
                 android:minHeight="48dp"
                 android:text="@string/connections_open_settings" />
 
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:text="SMS inbox scan (on-device only)"
+                android:textColor="@color/color_text_primary"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/smsScanStatusText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Scans your last 30 days of SMS locally on this phone. OTPs are skipped and full SMS text is never stored or uploaded."
+                android:textColor="@color/color_text_secondary"
+                android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/scanSmsInboxButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:minHeight="48dp"
+                android:text="Scan SMS inbox (last 30 days)" />
+
             <com.google.android.material.checkbox.MaterialCheckBox
                 android:id="@+id/cloudSyncConsentCheckbox"
                 android:layout_width="match_parent"
