@@ -1,8 +1,13 @@
 import type { NextConfig } from "next";
 
+const buildCommit = (process.env.VERCEL_GIT_COMMIT_SHA || process.env.NEXT_PUBLIC_BUILD_ID || "").trim().slice(0, 12);
+
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  env: {
+    NEXT_PUBLIC_BUILD_ID: buildCommit
+  },
   async headers() {
     return [
       {

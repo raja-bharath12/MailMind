@@ -753,6 +753,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       }
     };
 
+    const clientBuildId = (process.env.NEXT_PUBLIC_BUILD_ID || "").trim();
+
     const checkAppVersion = async () => {
       try {
         if (swReg) await swReg.update().catch(() => undefined);
@@ -765,51 +767,60 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           android?: { downloadUrl?: string; latestVersionName?: string };
         };
         const incoming = (data.buildId || "").trim();
-        if (data.version) {
-          setAppVersionLabel(`v${data.version}`);
-        }
-        if (incoming) {
-          const label = `v${data.version || "1.0.0"}`;
-          setAppVersionLabel(label);
-          // Show "What's New" automatically on first load after the web app updates (never spam first-time visitors).
-          try {
-            const seenKey = "mailmind_last_seen_build";
-            const lastSeen = window.localStorage.getItem(seenKey);
-            if (!lastSeen) {
-              window.localStorage.setItem(seenKey, incoming);
-            } else if (lastSeen !== incoming && !initialBuildIdRef.current) {
-              window.localStorage.setItem(seenKey, incoming);
-              setWhatsNewModal({
-                label,
-                highlights: Array.isArray(data.webHighlights) && data.webHighlights.length > 0
-                  ? data.webHighlights
-                  : ["Bug fixes, performance improvements, and updated sync reliability."]
-              });
-            }
-          } catch {
-            // Ignore localStorage access errors.
-          }
-        }
+        const label = `v${data.version || "1.0.0"}`;
+        setAppVersionLabel(label);
+
         if (data.android?.downloadUrl?.startsWith("https://")) {
           setAndroidDownloadUrl(data.android.downloadUrl);
           setAndroidVersionName(data.android.latestVersionName || "");
         }
         if (!incoming) return;
+
+        // Track the live build on first check so even without NEXT_PUBLIC_BUILD_ID we catch subsequent deploys.
         if (!initialBuildIdRef.current) {
-          initialBuildIdRef.current = incoming;
-        } else if (incoming !== initialBuildIdRef.current) {
+          initialBuildIdRef.current = clientBuildId || incoming;
+        }
+
+        const isOutdated =
+          (Boolean(clientBuildId) && incoming !== clientBuildId) ||
+          (Boolean(initialBuildIdRef.current) && incoming !== initialBuildIdRef.current);
+
+        if (isOutdated) {
           notifyWebUpdate(incoming, data.version || "new");
+          return;
+        }
+
+        // User is on the latest build: show "What's New" once if upgraded since last seen.
+        try {
+          const seenKey = "mailmind_last_seen_build";
+          const lastSeen = window.localStorage.getItem(seenKey);
+          if (!lastSeen) {
+            window.localStorage.setItem(seenKey, incoming);
+          } else if (lastSeen !== incoming) {
+            window.localStorage.setItem(seenKey, incoming);
+            setWhatsNewModal({
+              label,
+              highlights: Array.isArray(data.webHighlights) && data.webHighlights.length > 0
+                ? data.webHighlights
+                : ["Bug fixes, performance improvements, and updated sync reliability."]
+            });
+          }
+        } catch {
+          // Ignore localStorage access errors.
         }
       } catch {
         // Ignore offline/transient version check errors.
       }
     };
     void checkAppVersion();
-    const versionTimer = setInterval(() => void checkAppVersion(), 15 * 60_000);
+    // Lightweight 200-byte check every 2 minutes + whenever the user returns to the app.
+    const versionTimer = setInterval(() => void checkAppVersion(), 2 * 60_000);
     const onVisibility = () => {
       if (document.visibilityState === "visible") void checkAppVersion();
     };
+    const onFocus = () => void checkAppVersion();
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
     try {
       const savedTheme = window.localStorage.getItem("mailmind_theme");
       if (savedTheme === "dark") setDark(true);
@@ -897,6 +908,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       if (timer) clearInterval(timer);
       clearInterval(versionTimer);
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
       window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
       window.removeEventListener("appinstalled", onAppInstalled);
       if ("serviceWorker" in navigator) navigator.serviceWorker.removeEventListener("message", onSwMessage);
@@ -1348,6 +1360,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }
 
   function applyWebUpdate() {
+    if ("caches" in window) {
+      void caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))).catch(() => undefined);
+    }
     if (waitingWorker) {
       let reloaded = false;
       navigator.serviceWorker.addEventListener("controllerchange", () => {
@@ -1358,7 +1373,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       waitingWorker.postMessage({ type: "SKIP_WAITING" });
       setTimeout(() => {
         if (!reloaded) window.location.reload();
-      }, 1500);
+      }, 1200);
       return;
     }
     window.location.reload();
