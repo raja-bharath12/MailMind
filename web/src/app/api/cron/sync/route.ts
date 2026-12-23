@@ -11,7 +11,8 @@ import {
   refreshGoogleAccessToken
 } from "@/lib/gmail";
 import { buildSafePushPayload, sendFcmToUser, sendWebPushToUser } from "@/lib/push";
-import { jsonNoStore } from "@/lib/security";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { getClientIpHashSource, jsonNoStore } from "@/lib/security";
 import { isCancellationText } from "@/lib/smart_extract";
 import { formatDateOrDateTimeInZone, normalizeTimeZone } from "@/lib/timezone";
 
@@ -36,6 +37,12 @@ function verifyCronSecret(request: NextRequest): boolean {
  * alerts for newly created actionable deadlines or date changes.
  */
 async function handleCronSync(request: NextRequest) {
+  const rl = checkRateLimit("cron_sync", getClientIpHashSource(request), 12, 60_000);
+  if (!rl.allowed) {
+    const res = jsonNoStore({ error: "Rate limit exceeded" }, { status: 429 });
+    res.headers.set("Retry-After", String(rl.retryAfterSeconds));
+    return res;
+  }
   if (!verifyCronSecret(request)) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }

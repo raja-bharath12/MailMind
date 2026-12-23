@@ -45,13 +45,29 @@ function ensureVapidConfigured(): boolean {
   return true;
 }
 
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  "fcm.googleapis.com",
+  "android.googleapis.com",
+  ".push.services.mozilla.com",
+  ".notify.windows.com",
+  ".push.apple.com"
+];
+
 export function isValidPushEndpoint(endpoint: unknown): endpoint is string {
   if (typeof endpoint !== "string") return false;
   const trimmed = endpoint.trim();
   if (!trimmed || trimmed.length > 2048) return false;
   try {
     const u = new URL(trimmed);
-    return u.protocol === "https:" && Boolean(u.hostname);
+    if (u.protocol !== "https:" || !u.hostname || u.username || u.password) return false;
+    const host = u.hostname.toLowerCase();
+    // Block localhost and IP literals to prevent SSRF against internal services.
+    if (host === "localhost" || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
+      return false;
+    }
+    return ALLOWED_PUSH_HOST_SUFFIXES.some((suffix) =>
+      suffix.startsWith(".") ? host.endsWith(suffix) : host === suffix
+    );
   } catch {
     return false;
   }
@@ -236,6 +252,7 @@ export async function sendFcmToUser(
               }
             }
           }),
+          signal: AbortSignal.timeout(10_000),
           cache: "no-store"
         }
       );

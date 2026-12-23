@@ -10,7 +10,8 @@ import {
 } from "@/lib/notify_schedule";
 import { buildSafePushPayload, sendFcmToUser, sendWebPushToUser } from "@/lib/push";
 import { isPubSubConfigured } from "@/lib/pubsub";
-import { jsonNoStore } from "@/lib/security";
+import { checkRateLimit } from "@/lib/rateLimit";
+import { getClientIpHashSource, jsonNoStore } from "@/lib/security";
 import { normalizeTimeZone } from "@/lib/timezone";
 
 export const runtime = "nodejs";
@@ -26,6 +27,12 @@ function verifyCronSecret(request: NextRequest): boolean {
 }
 
 async function handleCron(request: NextRequest) {
+  const rl = checkRateLimit("cron_notify", getClientIpHashSource(request), 12, 60_000);
+  if (!rl.allowed) {
+    const res = jsonNoStore({ error: "Rate limit exceeded" }, { status: 429 });
+    res.headers.set("Retry-After", String(rl.retryAfterSeconds));
+    return res;
+  }
   if (!verifyCronSecret(request)) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }

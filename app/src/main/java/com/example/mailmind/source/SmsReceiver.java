@@ -45,8 +45,9 @@ public class SmsReceiver extends BroadcastReceiver {
             }
         }
 
-        final String finalSender = sender;
-        final String finalBody = bodyBuilder.toString().trim();
+        final String finalSender = sender.length() > 80 ? sender.substring(0, 80) : sender;
+        String rawText = bodyBuilder.toString().trim();
+        final String finalBody = rawText.length() > 4000 ? rawText.substring(0, 4000) : rawText;
         final long finalTimestamp = timestamp;
         final Context appContext = context.getApplicationContext();
         final PendingResult pendingResult = goAsync();

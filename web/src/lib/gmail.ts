@@ -352,20 +352,54 @@ function stripLeakedCss(text: string): string {
   return cleaned.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function sanitizeEmailHtml(rawHtml: string): string {
-  let html = rawHtml
-    .replace(/<(script|iframe|object|embed|applet|frame|frameset|form|input|button|textarea|select|meta|link|base|noscript|svg|math)[^>]*>[\s\S]*?<\/\1>/gi, "")
-    .replace(/<(script|iframe|object|embed|applet|frame|frameset|form|input|button|textarea|select|meta|link|base|noscript|svg|math)[^>]*\/?>/gi, "")
-    .replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/\s+(href|src|action|formaction|xlink:href)\s*=\s*("|\')\s*(javascript|vbscript|data\s*:\s*text\/html)[^"']*\2/gi, "")
-    .replace(/\s+(href|src|action|formaction)\s*=\s*(javascript|vbscript):[^\s>]*/gi, "");
+export function sanitizeEmailHtml(rawHtml: string): string {
+  // Bound payload before regex passes to prevent CPU exhaustion on oversized HTML mail.
+  let html = rawHtml.length > 250_000 ? rawHtml.slice(0, 250_000) : rawHtml;
 
-  // Ensure external links always open safely in a new tab.
-  html = html.replace(/<a\b(?![^>]*\btarget=)/gi, '<a target="_blank" rel="noopener noreferrer" ');
-  // Cap HTML payload size for fast rendering.
-  if (html.length > 250_000) {
-    html = html.slice(0, 250_000);
+  // Multi-pass stripping closes nested tag bypasses (e.g. <scr<script>ipt>).
+  const blockedTags = /<(script|style|iframe|object|embed|applet|frame|frameset|form|input|button|textarea|select|meta|link|base|noscript|svg|math)[^>]*>[\s\S]*?<\/\1>/gi;
+  const blockedVoidTags = /<(script|style|iframe|object|embed|applet|frame|frameset|form|input|button|textarea|select|meta|link|base|noscript|svg|math)[^>]*\/?>/gi;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = html.replace(blockedTags, "").replace(blockedVoidTags, "");
+    if (next === html) break;
+    html = next;
   }
+
+  // Strip HTML comments (prevents conditional/IE or parser-differential payloads).
+  html = html.replace(/<!--[\s\S]*?-->/g, "");
+
+  // Strip all inline event handlers (quoted, single-quoted, or unquoted).
+  for (let pass = 0; pass < 2; pass++) {
+    html = html.replace(/\s+on[a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  }
+
+  // Neutralize dangerous URI schemes including HTML-entity-obfuscated javascript:/vbscript:/data:text/html.
+  html = html.replace(/\s+(href|src|action|formaction|xlink:href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (match, attr: string, dq?: string, sq?: string, uq?: string) => {
+    const rawVal = (dq ?? sq ?? uq ?? "").trim();
+    const decoded = decodeHtmlEntities(rawVal).replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+    const lowerAttr = attr.toLowerCase();
+    if (lowerAttr === "href") {
+      if (decoded.startsWith("https://") || decoded.startsWith("http://") || decoded.startsWith("mailto:")) {
+        return ` ${lowerAttr}="${rawVal.replace(/"/g, "&quot;")}"`;
+      }
+      return "";
+    }
+    if (lowerAttr === "src") {
+      if (decoded.startsWith("https://") || decoded.startsWith("data:image/png;") || decoded.startsWith("data:image/jpeg;") || decoded.startsWith("data:image/gif;") || decoded.startsWith("data:image/webp;")) {
+        return ` ${lowerAttr}="${rawVal.replace(/"/g, "&quot;")}"`;
+      }
+      return "";
+    }
+    return "";
+  });
+
+  // Always enforce safe external link attributes on every anchor tag.
+  html = html.replace(/<a\b([^>]*)>/gi, (_m, attrs: string) => {
+    const cleaned = attrs
+      .replace(/\s+target\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/\s+rel\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+    return `<a${cleaned} target="_blank" rel="noopener noreferrer">`;
+  });
 
   const innerCsp =
     "default-src 'none'; img-src https: data:; style-src 'unsafe-inline'; font-src https: data:; base-uri 'none'; form-action 'none';";
@@ -503,9 +537,11 @@ export async function sendGmailReply(
     'Content-Type: text/plain; charset="UTF-8"'
   ];
   if (input.inReplyTo) {
-    const cleanRef = input.inReplyTo.replace(/[\r\n]+/g, "").trim();
-    headers.push(`In-Reply-To: ${cleanRef}`);
-    headers.push(`References: ${cleanRef}`);
+    const cleanRef = input.inReplyTo.replace(/[\r\n\0]+/g, "").trim().slice(0, 250);
+    if (/^<[^<>\s]+@[^<>\s]+>$/.test(cleanRef) || /^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+$/.test(cleanRef)) {
+      headers.push(`In-Reply-To: ${cleanRef}`);
+      headers.push(`References: ${cleanRef}`);
+    }
   }
   const rawMessage = `${headers.join("\r\n")}\r\n\r\n${input.body.trim()}`;
   const encoded = Buffer.from(rawMessage, "utf8")

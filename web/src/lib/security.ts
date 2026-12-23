@@ -13,10 +13,14 @@ export function jsonNoStore(body: unknown, init?: ResponseInit): NextResponse {
 }
 
 // Defense-in-depth CSRF check for cookie-authenticated state-changing requests.
-// Non-browser Authorization: Bearer calls (e.g. Android app) do not carry browser Origin cookies.
+// Non-browser Authorization: Bearer calls (e.g. Android app) only bypass Origin checks
+// when NO browser session cookie is attached.
 export function verifySameOriginCsrf(request: NextRequest): boolean {
   const authHeader = request.headers.get("authorization") ?? "";
-  if (authHeader.startsWith("Bearer ")) {
+  const hasSessionCookie = Boolean(
+    request.cookies.get("__Host-mm_session")?.value || request.cookies.get("mm_session")?.value
+  );
+  if (authHeader.startsWith("Bearer ") && !hasSessionCookie) {
     return true;
   }
 

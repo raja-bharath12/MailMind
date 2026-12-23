@@ -72,6 +72,9 @@ export function decryptToken(
     const iv = Buffer.from(parts[1], "base64url");
     const tag = Buffer.from(parts[2], "base64url");
     const ciphertext = Buffer.from(parts[3], "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) {
+      throw new Error("Invalid encrypted token parameters");
+    }
     const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
     if (aadContext) {
       decipher.setAAD(Buffer.from(aadContext, "utf8"));
@@ -117,6 +120,9 @@ export function decryptOAuthTransaction(payload: string): string | null {
     const iv = Buffer.from(parts[1], "base64url");
     const tag = Buffer.from(parts[2], "base64url");
     const ciphertext = Buffer.from(parts[3], "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) {
+      return null;
+    }
     const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAAD(INFO_OAUTH_TX_ENC);
     decipher.setAuthTag(tag);

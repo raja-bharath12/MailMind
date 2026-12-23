@@ -1,4 +1,9 @@
-import { parseGitHubRelease, type GitHubReleasePayload, type ParsedAndroidRelease } from "@/lib/releases";
+import {
+  isTrustedApkDownloadUrl,
+  parseGitHubRelease,
+  type GitHubReleasePayload,
+  type ParsedAndroidRelease
+} from "@/lib/releases";
 import { jsonNoStore } from "@/lib/security";
 
 export const runtime = "nodejs";
@@ -25,6 +30,7 @@ async function fetchLatestGitHubRelease(): Promise<ParsedAndroidRelease | null> 
         Accept: "application/vnd.github+json",
         "User-Agent": "MailMind-UpdateChecker"
       },
+      signal: AbortSignal.timeout(5_000),
       next: { revalidate: 300 }
     });
     if (!res.ok) {
@@ -60,7 +66,7 @@ export async function GET() {
   const envApkUrl = (process.env.ANDROID_APK_URL ?? "").trim();
 
   let android: ParsedAndroidRelease;
-  if (envVersionCode > 0 && envApkUrl.startsWith("https://")) {
+  if (envVersionCode > 0 && isTrustedApkDownloadUrl(envApkUrl)) {
     const envSha = (process.env.ANDROID_APK_SHA256 ?? "").trim().toLowerCase();
     android = {
       latestVersionCode: envVersionCode,

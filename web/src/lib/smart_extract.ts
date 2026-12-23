@@ -151,10 +151,11 @@ export function extractTextFromPdfBuffer(buffer: Buffer): string {
     const slice = buffer.subarray(startIdx, endTrimmed);
     let content = "";
     try {
-      content = zlib.inflateSync(slice).toString("latin1");
+      // Bound inflated size to 2 MB to block zip-bomb / decompression-bomb DoS.
+      content = zlib.inflateSync(slice, { maxOutputLength: 2 * 1024 * 1024 }).toString("latin1");
     } catch {
       try {
-        content = zlib.inflateRawSync(slice).toString("latin1");
+        content = zlib.inflateRawSync(slice, { maxOutputLength: 2 * 1024 * 1024 }).toString("latin1");
       } catch {
         content = slice.toString("latin1");
       }

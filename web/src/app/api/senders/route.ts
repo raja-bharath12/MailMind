@@ -74,16 +74,15 @@ export async function POST(request: NextRequest) {
       ON CONFLICT (user_id, sender_key) DO UPDATE SET rule = EXCLUDED.rule, created_at = EXCLUDED.created_at
     `;
 
-    // Apply immediately to existing reminders matching sender email or display name.
-    const matchEmail = `%${senderKey}%`;
-    const matchName = displayHint.length >= 3 ? `%${displayHint}%` : matchEmail;
+    // Use POSITION() instead of LIKE so %, _, or \ in sender names can never act as SQL wildcards.
+    const matchName = displayHint.length >= 3 ? displayHint : senderKey;
     if (rule === "MUTE") {
       await sql`
         UPDATE reminders
         SET status = 'DISMISSED', needs_review = FALSE
         WHERE user_id = ${user.id}
           AND status = 'ACTIVE'
-          AND (LOWER(sender) LIKE ${matchEmail} OR LOWER(sender) LIKE ${matchName})
+          AND (POSITION(${senderKey} IN LOWER(sender)) > 0 OR POSITION(${matchName} IN LOWER(sender)) > 0)
       `;
     } else {
       await sql`
@@ -91,7 +90,7 @@ export async function POST(request: NextRequest) {
         SET priority = 'HIGH', score = GREATEST(score, 85), needs_review = FALSE, confidence = 100
         WHERE user_id = ${user.id}
           AND status = 'ACTIVE'
-          AND (LOWER(sender) LIKE ${matchEmail} OR LOWER(sender) LIKE ${matchName})
+          AND (POSITION(${senderKey} IN LOWER(sender)) > 0 OR POSITION(${matchName} IN LOWER(sender)) > 0)
       `;
     }
     return jsonNoStore({ ok: true, senderKey, rule });

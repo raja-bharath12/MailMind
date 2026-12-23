@@ -18,7 +18,7 @@ public class AppUpdateCheckerTest {
     public void parsesNewerHttpsRelease() {
         String json = "{\"version\":\"1.1.0\",\"buildId\":\"abc123\",\"android\":{"
                 + "\"latestVersionCode\":2,\"latestVersionName\":\"1.1.0\","
-                + "\"downloadUrl\":\"https://example.com/mailmind-1.1.0.apk\","
+                + "\"downloadUrl\":\"https://github.com/raja-bharath12/MailMind/releases/download/v1.1.0/mailmind-1.1.0.apk\","
                 + "\"releaseNotes\":\"Faster sync\",\"forceUpdate\":false}}";
         AppUpdateChecker.UpdateInfo info = AppUpdateChecker.parseUpdateInfo(json, 1);
         assertNotNull(info);
@@ -29,12 +29,18 @@ public class AppUpdateCheckerTest {
     }
 
     @Test
-    public void rejectsSameOrOlderVersionAndInsecureHttpUrl() {
-        String sameVersion = "{\"android\":{\"latestVersionCode\":1,\"downloadUrl\":\"https://example.com/a.apk\"}}";
+    public void rejectsSameOrOlderVersionInsecureHttpAndUntrustedHosts() {
+        String sameVersion = "{\"android\":{\"latestVersionCode\":1,\"downloadUrl\":\"https://github.com/raja-bharath12/MailMind/releases/download/v1/a.apk\"}}";
         assertNull(AppUpdateChecker.parseUpdateInfo(sameVersion, 1));
 
-        String httpUrl = "{\"android\":{\"latestVersionCode\":5,\"downloadUrl\":\"http://example.com/a.apk\"}}";
+        String httpUrl = "{\"android\":{\"latestVersionCode\":5,\"downloadUrl\":\"http://github.com/raja-bharath12/MailMind/releases/download/v5/a.apk\"}}";
         assertNull(AppUpdateChecker.parseUpdateInfo(httpUrl, 1));
+
+        String untrustedHost = "{\"android\":{\"latestVersionCode\":5,\"downloadUrl\":\"https://evil.example.com/a.apk\"}}";
+        assertNull(AppUpdateChecker.parseUpdateInfo(untrustedHost, 1));
+
+        String userInfoTrick = "{\"android\":{\"latestVersionCode\":5,\"downloadUrl\":\"https://user@github.com/raja-bharath12/MailMind/releases/download/v5/a.apk\"}}";
+        assertNull(AppUpdateChecker.parseUpdateInfo(userInfoTrick, 1));
     }
 
     @Test

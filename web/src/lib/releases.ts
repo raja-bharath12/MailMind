@@ -34,6 +34,24 @@ export interface ParsedAndroidRelease {
  *   SHA256: <64-char-hex>
  *   FORCE_UPDATE: true
  */
+export function isTrustedApkDownloadUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" || u.username || u.password) return false;
+    const host = u.hostname.toLowerCase();
+    return (
+      host === "github.com" ||
+      host === "objects.githubusercontent.com" ||
+      host === "release-assets.githubusercontent.com"
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function parseGitHubRelease(payload: GitHubReleasePayload | null | undefined): ParsedAndroidRelease | null {
   if (!payload || payload.draft || payload.prerelease) {
     return null;
@@ -44,8 +62,7 @@ export function parseGitHubRelease(payload: GitHubReleasePayload | null | undefi
     (a) =>
       typeof a.name === "string" &&
       a.name.toLowerCase().endsWith(".apk") &&
-      typeof a.browser_download_url === "string" &&
-      a.browser_download_url.startsWith("https://")
+      isTrustedApkDownloadUrl(a.browser_download_url)
   );
   if (!apkAsset || !apkAsset.browser_download_url) {
     return null;

@@ -253,5 +253,7 @@ export async function POST(request: NextRequest) {
   if (inserted.length === 0) {
     return jsonNoStore({ ok: true, duplicate: true }, { status: 200 });
   }
-  return jsonNoStore({ reminder: mapRow(inserted[0], now, "UTC", 0) }, { status: 201 });
+  const tzRows = (await sql`SELECT timezone FROM users WHERE id = ${user.id} LIMIT 1`) as Array<{ timezone?: string }>;
+  const userTz = isValidTimeZone(tzRows[0]?.timezone) ? tzRows[0]!.timezone! : "UTC";
+  return jsonNoStore({ reminder: mapRow(inserted[0], now, userTz, 0) }, { status: 201 });
 }

@@ -38,15 +38,20 @@ export async function POST(request: NextRequest) {
   await ensureSchemaUpgrades();
   const sql = getSql();
   const now = Date.now();
-  await sql`
+  // Prevent cross-user FCM token hijacking: only update an existing token if owned by the same user.
+  const rows = (await sql`
     INSERT INTO device_tokens (user_id, token, platform, device_label, updated_at)
     VALUES (${user.id}, ${token}, ${platform}, ${deviceLabel}, ${now})
     ON CONFLICT (token) DO UPDATE SET
-      user_id = EXCLUDED.user_id,
       platform = EXCLUDED.platform,
       device_label = EXCLUDED.device_label,
       updated_at = EXCLUDED.updated_at
-  `;
+    WHERE device_tokens.user_id = ${user.id}
+    RETURNING id
+  `) as Array<{ id: number }>;
+  if (rows.length === 0) {
+    return jsonNoStore({ error: "This device token is already registered to another account." }, { status: 409 });
+  }
   return jsonNoStore({ ok: true });
 }
 

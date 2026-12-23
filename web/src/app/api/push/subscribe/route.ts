@@ -45,15 +45,21 @@ export async function POST(request: NextRequest) {
   await ensureSchemaUpgrades();
   const sql = getSql();
   const now = Date.now();
-  await sql`
+  // Prevent cross-user endpoint hijacking: only update an existing endpoint if owned by the same user.
+  const rows = (await sql`
     INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, device_label, created_at)
     VALUES (${user.id}, ${endpoint}, ${p256dh}, ${auth}, ${deviceLabel}, ${now})
     ON CONFLICT (endpoint) DO UPDATE SET
-      user_id = EXCLUDED.user_id,
       p256dh = EXCLUDED.p256dh,
       auth = EXCLUDED.auth,
       device_label = EXCLUDED.device_label
-  `;
+    WHERE push_subscriptions.user_id = ${user.id}
+    RETURNING id
+  `) as Array<{ id: number }>;
+
+  if (rows.length === 0) {
+    return jsonNoStore({ error: "This push endpoint is already bound to another account." }, { status: 409 });
+  }
 
   return jsonNoStore({ ok: true });
 }

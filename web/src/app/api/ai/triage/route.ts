@@ -80,18 +80,51 @@ export async function POST(request: NextRequest) {
     "</email_data>"
   ].join("\n");
 
+const ALLOWED_AI_CATEGORIES = new Set(["WORK", "BILLING", "SECURITY", "OTHER", "NOISE"]);
+
+function sanitizeAiResult(rawText: string): {
+  is_actionable: boolean;
+  category: string;
+  importance: number;
+  action_summary: string;
+  deadline_iso: string | null;
+} | null {
+  try {
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const cat = typeof parsed.category === "string" ? parsed.category.toUpperCase() : "OTHER";
+    const imp = Number(parsed.importance ?? 0);
+    return {
+      is_actionable: Boolean(parsed.is_actionable),
+      category: ALLOWED_AI_CATEGORIES.has(cat) ? cat : "OTHER",
+      importance: Number.isFinite(imp) ? Math.max(0, Math.min(100, Math.round(imp))) : 0,
+      action_summary: redactSensitiveText(String(parsed.action_summary ?? "").slice(0, 100)),
+      deadline_iso: typeof parsed.deadline_iso === "string" && /^\d{4}-\d{2}-\d{2}/.test(parsed.deadline_iso)
+        ? parsed.deadline_iso.slice(0, 32)
+        : null
+    };
+  } catch {
+    return null;
+  }
+}
+
   try {
     const geminiKey = process.env.GEMINI_API_KEY?.trim();
     if (geminiKey) {
+      // Send API key in header (never query string) so it cannot leak into request logs.
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": geminiKey
+          },
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: { responseMimeType: "application/json", temperature: 0 }
           }),
+          signal: AbortSignal.timeout(10_000),
           cache: "no-store"
         }
       );
@@ -100,7 +133,8 @@ export async function POST(request: NextRequest) {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
       const raw = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-      return jsonNoStore({ enabled: true, result: JSON.parse(raw) });
+      const result = sanitizeAiResult(raw);
+      return result ? jsonNoStore({ enabled: true, result }) : jsonNoStore({ enabled: true, fallback: "rules" });
     }
 
     const openAiKey = process.env.OPENAI_API_KEY?.trim();
@@ -117,6 +151,7 @@ export async function POST(request: NextRequest) {
           response_format: { type: "json_object" },
           messages: [{ role: "user", content: prompt }]
         }),
+        signal: AbortSignal.timeout(10_000),
         cache: "no-store"
       });
       if (!res.ok) return jsonNoStore({ enabled: true, fallback: "rules" });
@@ -124,7 +159,8 @@ export async function POST(request: NextRequest) {
         choices?: Array<{ message?: { content?: string } }>;
       };
       const raw = data.choices?.[0]?.message?.content ?? "{}";
-      return jsonNoStore({ enabled: true, result: JSON.parse(raw) });
+      const result = sanitizeAiResult(raw);
+      return result ? jsonNoStore({ enabled: true, result }) : jsonNoStore({ enabled: true, fallback: "rules" });
     }
     return jsonNoStore({ enabled: false, fallback: "rules" });
   } catch {

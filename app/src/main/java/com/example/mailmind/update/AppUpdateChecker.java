@@ -154,9 +154,45 @@ public final class AppUpdateChecker {
     private AppUpdateChecker() {
     }
 
+    private static final long MAX_APK_BYTES = 100L * 1024L * 1024L;
+    private static final String[] TRUSTED_APK_HOSTS = new String[]{
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com"
+    };
+
+    public static boolean isTrustedApkUrl(@Nullable String rawUrl) {
+        if (rawUrl == null) {
+            return false;
+        }
+        String trimmed = rawUrl.trim();
+        if (!trimmed.startsWith("https://")) {
+            return false;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(trimmed);
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getUserInfo() != null) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null) {
+                return false;
+            }
+            String lower = host.toLowerCase(Locale.ROOT);
+            for (String allowed : TRUSTED_APK_HOSTS) {
+                if (lower.equals(allowed)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     /**
      * Pure JSON parser (unit-testable). Returns UpdateInfo only when
-     * latestVersionCode > currentVersionCode and downloadUrl uses HTTPS.
+     * latestVersionCode > currentVersionCode and downloadUrl uses HTTPS on a trusted host.
      */
     @Nullable
     public static UpdateInfo parseUpdateInfo(@Nullable String json, int currentVersionCode) {
@@ -173,7 +209,7 @@ public final class AppUpdateChecker {
             String downloadUrl = androidObj.has("downloadUrl") && !androidObj.get("downloadUrl").isJsonNull()
                     ? androidObj.get("downloadUrl").getAsString().trim()
                     : "";
-            if (latestCode <= currentVersionCode || !downloadUrl.startsWith("https://")) {
+            if (latestCode <= currentVersionCode || !isTrustedApkUrl(downloadUrl)) {
                 return null;
             }
             String versionName = androidObj.has("latestVersionName") && !androidObj.get("latestVersionName").isJsonNull()
@@ -376,7 +412,22 @@ public final class AppUpdateChecker {
                     mainHandler().post(() -> callback.onError("Download failed (HTTP " + response.code() + ")."));
                     return;
                 }
+                // Verify final redirect destination stayed on HTTPS & a trusted host, and reject HTML error pages.
+                String finalUrl = response.request().url().toString();
+                if (!isTrustedApkUrl(finalUrl)) {
+                    mainHandler().post(() -> callback.onError("Update download blocked: untrusted redirect URL."));
+                    return;
+                }
+                String contentType = response.header("Content-Type", "");
+                if (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("text/html")) {
+                    mainHandler().post(() -> callback.onError("Update download returned a web page instead of an APK."));
+                    return;
+                }
                 long totalBytes = response.body().contentLength();
+                if (totalBytes > MAX_APK_BYTES) {
+                    mainHandler().post(() -> callback.onError("Update file exceeds safe size limit."));
+                    return;
+                }
                 long downloaded = 0L;
                 int lastPercent = -1;
                 try (InputStream in = response.body().byteStream();
@@ -384,8 +435,14 @@ public final class AppUpdateChecker {
                     byte[] buffer = new byte[8192];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
-                        out.write(buffer, 0, read);
                         downloaded += read;
+                        if (downloaded > MAX_APK_BYTES) {
+                            //noinspection ResultOfMethodCallIgnored
+                            apkFile.delete();
+                            mainHandler().post(() -> callback.onError("Update file exceeded safe size limit."));
+                            return;
+                        }
+                        out.write(buffer, 0, read);
                         if (callback instanceof ProgressCallback && totalBytes > 0L) {
                             int pct = (int) Math.min(100L, (downloaded * 100L) / totalBytes);
                             if (pct != lastPercent) {
@@ -433,6 +490,7 @@ public final class AppUpdateChecker {
                 .build();
         return new OkHttpClient.Builder()
                 .connectionSpecs(Collections.singletonList(modernTls))
+                .followSslRedirects(false)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .build();

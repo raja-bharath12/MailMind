@@ -47,10 +47,17 @@ export async function POST(request: NextRequest) {
     return jsonNoStore({ error: "Confirmation is required before sending mail." }, { status: 400 });
   }
   const to = String(body.to ?? "").trim();
-  const subject = String(body.subject ?? "").trim().slice(0, 200);
+  const subject = String(body.subject ?? "").replace(/[\r\n\0]+/g, " ").trim().slice(0, 200);
   const messageBody = String(body.body ?? "").trim().slice(0, 5000);
-  if (!to.includes("@") || !subject || !messageBody) {
-    return jsonNoStore({ error: "Recipient, subject, and reply text are required." }, { status: 400 });
+  const singleEmailRe = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/;
+  const threadId = typeof body.threadId === "string" && /^[a-zA-Z0-9_-]{6,64}$/.test(body.threadId.trim())
+    ? body.threadId.trim()
+    : undefined;
+  const inReplyTo = typeof body.inReplyTo === "string"
+    ? body.inReplyTo.replace(/[\r\n\0]+/g, "").trim().slice(0, 250)
+    : undefined;
+  if (!singleEmailRe.test(to) || to.length > 254 || !subject || !messageBody) {
+    return jsonNoStore({ error: "A single valid recipient email, subject, and reply text are required." }, { status: 400 });
   }
 
   await ensureSchemaUpgrades();
@@ -80,8 +87,8 @@ export async function POST(request: NextRequest) {
       to,
       subject,
       body: messageBody,
-      threadId: body.threadId,
-      inReplyTo: body.inReplyTo
+      threadId,
+      inReplyTo
     });
     return jsonNoStore({ ok: true, id: result.id });
   } catch {

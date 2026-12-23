@@ -75,15 +75,19 @@ public final class SmsInboxScanner {
             long receivedAt,
             boolean notifyIfNew
     ) {
-        if (rawBody.trim().isEmpty() || SourcePrivacyHelper.isOtpOnlyMessage(rawBody)) {
+        if (rawBody.trim().isEmpty()) {
             return false;
         }
-        int keywordScore = KeywordRules.score(rawAddress, rawBody);
+        String boundedBody = rawBody.length() > 4000 ? rawBody.substring(0, 4000) : rawBody;
+        if (SourcePrivacyHelper.isOtpOnlyMessage(boundedBody)) {
+            return false;
+        }
+        int keywordScore = KeywordRules.score(rawAddress, boundedBody);
         if (keywordScore == KeywordRules.SCORE_NONE) {
             return false;
         }
         DateExtractor dateExtractor = new DateExtractor();
-        DateExtractor.ExtractedDate extracted = dateExtractor.extract("", rawBody, receivedAt);
+        DateExtractor.ExtractedDate extracted = dateExtractor.extract("", boundedBody, receivedAt);
         if (extracted == null) {
             return false;
         }

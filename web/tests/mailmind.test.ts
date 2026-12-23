@@ -39,7 +39,8 @@ import { isValidPushEndpoint } from "../src/lib/push";
 import { rankTopTasks } from "../src/lib/prioritize";
 import { computeInsights } from "../src/lib/insights";
 import { extractActionChecklist, extractTextFromPdfBuffer, isCancellationText } from "../src/lib/smart_extract";
-import { parseGitHubRelease } from "../src/lib/releases";
+import { isTrustedApkDownloadUrl, parseGitHubRelease } from "../src/lib/releases";
+import { sanitizeEmailHtml } from "../src/lib/gmail";
 import zlib from "node:zlib";
 
 // Fixed IST anchor: 2026-12-23 09:00:00 IST (03:30:00 UTC)
@@ -426,9 +427,15 @@ test("crypto: HKDF + AES-256-GCM AAD binding, tamper check, legacy upgrade & HMA
   assert.equal(verifySessionValue(`${signed}x`), null);
 });
 
-test("push endpoint validation rejects HTTP and malformed endpoints", () => {
+test("push endpoint validation rejects HTTP, SSRF hosts, IPs, and arbitrary domains", () => {
   assert.equal(isValidPushEndpoint("https://fcm.googleapis.com/fcm/send/abc123"), true);
+  assert.equal(isValidPushEndpoint("https://updates.push.services.mozilla.com/wpush/v2/abc"), true);
   assert.equal(isValidPushEndpoint("http://fcm.googleapis.com/fcm/send/abc123"), false);
+  assert.equal(isValidPushEndpoint("https://127.0.0.1/internal"), false);
+  assert.equal(isValidPushEndpoint("https://169.254.169.254/latest/meta-data/"), false);
+  assert.equal(isValidPushEndpoint("https://localhost/hook"), false);
+  assert.equal(isValidPushEndpoint("https://evil.example.com/collect"), false);
+  assert.equal(isValidPushEndpoint("https://user:pass@fcm.googleapis.com/fcm/send/abc"), false);
   assert.equal(isValidPushEndpoint("not-a-url"), false);
   assert.equal(isValidPushEndpoint(""), false);
 });
@@ -688,4 +695,35 @@ test("parseGitHubRelease parses APK asset, metadata markers, and rejects drafts 
     }),
     null
   );
+  assert.equal(isTrustedApkDownloadUrl("https://evil.example.com/a.apk"), false);
+  assert.equal(isTrustedApkDownloadUrl("https://github.com/raja-bharath12/MailMind/releases/download/v2.3.1/app.apk"), true);
+});
+
+test("security: sanitizeEmailHtml blocks nested scripts, svg onload, entity-encoded javascript URIs, and styles", () => {
+  const nasty = [
+    '<scr<script>ipt>alert(1)</script>',
+    '<svg onload="alert(2)"><circle/></svg>',
+    '<style>body{display:none}</style>',
+    '<a href="&#106;avascript:alert(3)" target="_self">Click</a>',
+    '<a href="https://portal.college.edu/apply">Portal</a>',
+    '<img src="javascript:alert(4)" onerror="alert(5)">',
+    '<form action="https://phish.example.com"><input name="pw"></form>'
+  ].join("");
+  const safe = sanitizeEmailHtml(nasty);
+  assert.ok(!safe.toLowerCase().includes("<script"));
+  assert.ok(!safe.toLowerCase().includes("<svg"));
+  assert.ok(!safe.toLowerCase().includes("<form"));
+  assert.ok(!safe.toLowerCase().includes("onerror"));
+  assert.ok(!safe.toLowerCase().includes("javascript:"));
+  assert.ok(safe.includes('href="https://portal.college.edu/apply"'));
+  assert.ok(safe.includes('rel="noopener noreferrer"'));
+  assert.ok(safe.includes("Content-Security-Policy"));
+});
+
+test("security: decryptToken rejects truncated IV or auth tag", () => {
+  process.env.TOKEN_ENCRYPTION_KEY = crypto.randomBytes(32).toString("hex");
+  const badIv = `v2.${Buffer.from("short").toString("base64url")}.${Buffer.alloc(16).toString("base64url")}.${Buffer.from("cipher").toString("base64url")}`;
+  assert.throws(() => decryptToken(badIv, "ctx"));
+  const badTag = `v2.${Buffer.alloc(12).toString("base64url")}.${Buffer.from("short").toString("base64url")}.${Buffer.from("cipher").toString("base64url")}`;
+  assert.throws(() => decryptToken(badTag, "ctx"));
 });

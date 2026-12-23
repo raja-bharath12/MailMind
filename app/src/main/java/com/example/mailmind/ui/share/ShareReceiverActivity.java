@@ -24,8 +24,8 @@ public class ShareReceiverActivity extends Activity {
         Intent incoming = getIntent();
         if (incoming != null && Intent.ACTION_SEND.equals(incoming.getAction())
                 && "text/plain".equals(incoming.getType())) {
-            String subject = safe(incoming.getStringExtra(Intent.EXTRA_SUBJECT));
-            String sharedText = safe(incoming.getStringExtra(Intent.EXTRA_TEXT));
+            String subject = truncate(safe(incoming.getStringExtra(Intent.EXTRA_SUBJECT)), 200);
+            String sharedText = truncate(safe(incoming.getStringExtra(Intent.EXTRA_TEXT)), 4000);
 
             long now = System.currentTimeMillis();
             DateExtractor.ExtractedDate extracted = new DateExtractor().extract(subject, sharedText, now);
