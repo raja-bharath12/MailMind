@@ -31,12 +31,12 @@ export async function POST(request: NextRequest) {
 
   await ensureSchemaUpgrades();
   const sql = getSql();
-  if (body.all) {
+  if (body.all === true) {
     await sql`DELETE FROM push_subscriptions WHERE user_id = ${user.id}`;
   } else if (typeof body.endpoint === "string" && body.endpoint.trim()) {
     await sql`DELETE FROM push_subscriptions WHERE user_id = ${user.id} AND endpoint = ${body.endpoint.trim()}`;
   } else {
-    await sql`DELETE FROM push_subscriptions WHERE user_id = ${user.id}`;
+    return jsonNoStore({ ok: true, skipped: true });
   }
 
   return jsonNoStore({ ok: true });

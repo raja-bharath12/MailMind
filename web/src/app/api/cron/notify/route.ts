@@ -8,7 +8,7 @@ import {
   findDueScheduledEvents,
   type NotificationPrefs
 } from "@/lib/notify_schedule";
-import { buildSafePushPayload, sendFcmToUser, sendWebPushToUser } from "@/lib/push";
+import { buildSafePushPayload, isFcmConfigured, isWebPushConfigured, sendFcmToUser, sendWebPushToUser } from "@/lib/push";
 import { isPubSubConfigured } from "@/lib/pubsub";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { getClientIpHashSource, jsonNoStore } from "@/lib/security";
@@ -71,6 +71,18 @@ async function handleCron(request: NextRequest) {
           hideLockDetails: Boolean(prefRows[0].hide_lock_details)
         };
 
+    const [subCountRows, tokenCountRows] = await Promise.all([
+      isWebPushConfigured()
+        ? sql`SELECT COUNT(*)::int AS cnt FROM push_subscriptions WHERE user_id = ${user.id}`
+        : Promise.resolve([{ cnt: 0 }]),
+      isFcmConfigured()
+        ? sql`SELECT COUNT(*)::int AS cnt FROM device_tokens WHERE user_id = ${user.id}`
+        : Promise.resolve([{ cnt: 0 }])
+    ]);
+    const canDeliverPush =
+      Number((subCountRows as Array<{ cnt?: number }>)[0]?.cnt ?? 0) > 0 ||
+      Number((tokenCountRows as Array<{ cnt?: number }>)[0]?.cnt ?? 0) > 0;
+
     const activeReminders = (await sql`
       SELECT id, title, sender, source_type, source_id, priority,
              deadline_millis, has_time, custom_remind_at_millis, status, needs_review
@@ -78,10 +90,14 @@ async function handleCron(request: NextRequest) {
       WHERE user_id = ${user.id}
         AND status = 'ACTIVE'
         AND COALESCE(needs_review, FALSE) = FALSE
+        AND COALESCE(is_cancelled, FALSE) = FALSE
     `) as Array<Record<string, unknown>>;
 
     for (const r of activeReminders) {
       checkedReminders++;
+      if (!canDeliverPush) {
+        continue;
+      }
       const reminderId = Number(r.id);
       const dueEvents = findDueScheduledEvents({
         deadlineMillis: Number(r.deadline_millis),
@@ -135,11 +151,17 @@ async function handleCron(request: NextRequest) {
         sentWebPush += wp.sent;
         sentFcm += fcm.sent;
 
+        // If every push channel failed transiently, release the log lock so the next cron run can retry.
+        if (wp.sent === 0 && fcm.sent === 0) {
+          await sql`DELETE FROM notification_log WHERE id = ${Number(logged[0].id)} AND user_id = ${user.id}`;
+          continue;
+        }
+
         const kind = evt.eventType === "MORNING" ? "MORNING" : evt.eventType === "FOLLOWUP" ? "FOLLOWUP" : "DUE";
         await sql`
           INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
           VALUES (
-            ${user.id}, ${reminderId}, ${kind}, ${String(r.title)}, ${String(r.sender ?? "")},
+            ${user.id}, ${reminderId}, ${kind}, ${payload.title}, ${prefs.hideLockDetails ? "" : String(r.sender ?? "")},
             ${String(r.source_type ?? "EMAIL")}, ${String(r.priority ?? "MEDIUM")},
             ${payload.body}, ${Number(r.deadline_millis)}, ${now}, FALSE
           )

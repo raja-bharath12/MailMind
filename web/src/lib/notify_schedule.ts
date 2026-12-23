@@ -77,23 +77,33 @@ export function findDueScheduledEvents(input: {
   const prefs = input.prefs ?? DEFAULT_NOTIFICATION_PREFS;
   const safeTz = normalizeTimeZone(input.timeZone);
   const localNow = getZonedParts(input.nowMillis, safeTz);
-
-  // Respect user quiet hours for all scheduled pushes.
-  if (isWithinQuietHours(localNow.hour, prefs.quietStartHour, prefs.quietEndHour)) {
-    return [];
-  }
+  const inQuietHours = isWithinQuietHours(localNow.hour, prefs.quietStartHour, prefs.quietEndHour);
 
   const events: DueEventCandidate[] = [];
   const deadline = input.deadlineMillis;
   const dueTimeStr = input.hasTime ? formatTimeInZone(deadline, safeTz) : "today";
 
-  // Snooze wake-up alert fires at customRemindAtMillis when within window.
+  // Snooze wake-up alert fires even during quiet hours (explicitly requested by user).
   if (input.customRemindAtMillis > 0 && inWindow(input.nowMillis, input.customRemindAtMillis)) {
     events.push({
       eventType: "AT_DEADLINE",
       scheduledFor: input.customRemindAtMillis,
       timeLabel: input.hasTime ? `Snoozed reminder · due ${dueTimeStr}` : "Snoozed reminder"
     });
+    return events;
+  }
+
+  // Exact deadline alerts bypass quiet hours so late-night submissions are never silently missed.
+  if (input.hasTime && prefs.atDeadlineEnabled && inWindow(input.nowMillis, deadline)) {
+    events.push({
+      eventType: "AT_DEADLINE",
+      scheduledFor: deadline,
+      timeLabel: `Due now (${dueTimeStr})`
+    });
+  }
+
+  // Respect user quiet hours for advance & summary reminders.
+  if (inQuietHours) {
     return events;
   }
 
@@ -133,16 +143,7 @@ export function findDueScheduledEvents(input: {
     }
   }
 
-  // 4. At the deadline (timed tasks only)
-  if (input.hasTime && prefs.atDeadlineEnabled && inWindow(input.nowMillis, deadline)) {
-    events.push({
-      eventType: "AT_DEADLINE",
-      scheduledFor: deadline,
-      timeLabel: `Due now (${dueTimeStr})`
-    });
-  }
-
-  // 5. Follow-up completion check 15 minutes after deadline (timed tasks only)
+  // 4. Follow-up completion check 15 minutes after deadline (timed tasks only)
   if (input.hasTime && prefs.followupEnabled) {
     const followAt = deadline + 15 * 60 * 1000;
     if (inWindow(input.nowMillis, followAt)) {

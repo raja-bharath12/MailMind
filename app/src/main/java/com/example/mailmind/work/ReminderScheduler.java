@@ -69,13 +69,12 @@ public final class ReminderScheduler {
                     item.id,
                     SLOT_CUSTOM,
                     item.customRemindAtMillis,
-                    Constants.ALERT_KIND_DUE,
-                    "Reminder due"
+                    Constants.ALERT_KIND_SNOOZE,
+                    "Snoozed reminder"
             );
             return;
         }
 
-        boolean scheduledAny = false;
         if (item.morningReminderEnabled) {
             long morningMillis = computeMorning630Millis(item.deadlineMillis, ZoneId.systemDefault());
             if (morningMillis > now && morningMillis < item.deadlineMillis) {
@@ -87,7 +86,6 @@ public final class ReminderScheduler {
                         Constants.ALERT_KIND_MORNING,
                         "Morning 6:30 AM"
                 );
-                scheduledAny = true;
             }
         }
 
@@ -98,10 +96,9 @@ public final class ReminderScheduler {
                     item.id,
                     SLOT_ONE_DAY,
                     oneDayBefore,
-                    Constants.ALERT_KIND_DUE,
+                    Constants.ALERT_KIND_ONE_DAY,
                     "In 1 day"
             );
-            scheduledAny = true;
         }
 
         long twoHoursBefore = item.deadlineMillis - Constants.OFFSET_TWO_HOURS_MS;
@@ -111,19 +108,19 @@ public final class ReminderScheduler {
                     item.id,
                     SLOT_TWO_HOURS,
                     twoHoursBefore,
-                    Constants.ALERT_KIND_DUE,
+                    Constants.ALERT_KIND_TWO_HOURS,
                     "In 2 hours"
             );
-            scheduledAny = true;
         }
 
-        if (!scheduledAny && item.deadlineMillis > now) {
+        // Always schedule the exact deadline alert regardless of earlier advance reminders.
+        if (item.deadlineMillis > now) {
             scheduleExactOrFallback(
                     context,
                     item.id,
                     SLOT_AT_DEADLINE,
                     item.deadlineMillis,
-                    Constants.ALERT_KIND_DUE,
+                    Constants.ALERT_KIND_AT_DEADLINE,
                     "Due now"
             );
         }
@@ -141,6 +138,7 @@ public final class ReminderScheduler {
                     slot,
                     Constants.ALERT_KIND_DUE,
                     "",
+                    0L,
                     PendingIntent.FLAG_NO_CREATE | PendingIntent.FLAG_IMMUTABLE
             );
             if (pendingIntent != null) {
@@ -177,6 +175,7 @@ public final class ReminderScheduler {
                 slot,
                 alertKind,
                 offsetLabel,
+                triggerAtMillis,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
         if (pendingIntent == null) {
@@ -205,13 +204,15 @@ public final class ReminderScheduler {
             int slot,
             @NonNull String alertKind,
             @NonNull String offsetLabel,
+            long scheduledForMillis,
             int flags
     ) {
         Intent intent = new Intent(context, AlarmReceiver.class)
                 .setAction(Constants.ACTION_REMINDER_TRIGGER)
                 .putExtra(Constants.EXTRA_REMINDER_ID, reminderId)
                 .putExtra(Constants.EXTRA_ALERT_KIND, alertKind)
-                .putExtra(Constants.EXTRA_OFFSET_LABEL, offsetLabel);
+                .putExtra(Constants.EXTRA_OFFSET_LABEL, offsetLabel)
+                .putExtra(Constants.EXTRA_SCHEDULED_FOR, scheduledForMillis);
         int requestCode = (int) ((Math.abs(reminderId) % 200_000L) * 10L + slot);
         return PendingIntent.getBroadcast(context, requestCode, intent, flags);
     }

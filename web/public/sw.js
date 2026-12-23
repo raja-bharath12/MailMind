@@ -33,8 +33,8 @@ self.addEventListener("push", (event) => {
 
   const options = {
     body: payload.body,
-    icon: "/icon.svg",
-    badge: "/icon.svg",
+    icon: "/icon-192.png",
+    badge: "/badge-96.png",
     tag: payload.tag || "mailmind-general",
     renotify: true,
     data: {
@@ -69,14 +69,28 @@ self.addEventListener("notificationclick", (event) => {
   }
 
   // Inline Done / Snooze 1h notification buttons update the database directly.
+  // If offline or auth expired, open the reminder so the user can retry immediately.
   if (reminderId && (action === "done" || action === "snooze_1h")) {
+    const fallbackUrl = `/?reminderId=${encodeURIComponent(String(reminderId))}`;
     event.waitUntil(
       fetch(`/api/reminders/${encodeURIComponent(String(reminderId))}`, {
         method: "PATCH",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action })
-      }).catch(() => undefined)
+      })
+        .then((res) => {
+          if (!res.ok && self.clients.openWindow) {
+            return self.clients.openWindow(fallbackUrl);
+          }
+          return undefined;
+        })
+        .catch(() => {
+          if (self.clients.openWindow) {
+            return self.clients.openWindow(fallbackUrl);
+          }
+          return undefined;
+        })
     );
     return;
   }
@@ -100,10 +114,46 @@ self.addEventListener("notificationclick", (event) => {
 
 self.addEventListener("pushsubscriptionchange", (event) => {
   event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
-      for (const client of clients) {
-        client.postMessage({ type: "PUSH_SUBSCRIPTION_CHANGED" });
+    (async () => {
+      let renewed = false;
+      try {
+        const appServerKey = event.oldSubscription && event.oldSubscription.options
+          ? event.oldSubscription.options.applicationServerKey
+          : null;
+        let sub = event.newSubscription || null;
+        if (!sub && appServerKey) {
+          sub = await self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: appServerKey
+          });
+        }
+        if (sub) {
+          const json = sub.toJSON();
+          const res = await fetch("/api/push/subscribe", {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              endpoint: sub.endpoint,
+              keys: {
+                p256dh: (json.keys && json.keys.p256dh) || "",
+                auth: (json.keys && json.keys.auth) || ""
+              },
+              deviceLabel: "Browser (auto-renewed)"
+            })
+          });
+          renewed = res.ok;
+        }
+      } catch {
+        renewed = false;
       }
-    })
+
+      if (!renewed) {
+        const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+        for (const client of clients) {
+          client.postMessage({ type: "PUSH_SUBSCRIPTION_CHANGED" });
+        }
+      }
+    })()
   );
 });

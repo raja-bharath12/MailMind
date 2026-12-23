@@ -32,10 +32,12 @@ export async function getActivePushEndpoint(): Promise<string | null> {
 
 export default function NotificationsModal({
   open,
-  onClose
+  onClose,
+  onSubscriptionChange
 }: {
   open: boolean;
   onClose: () => void;
+  onSubscriptionChange?: (hasPushSubscription: boolean) => void;
 }) {
   const [prefs, setPrefs] = useState<NotificationPrefs>(DEFAULT_NOTIFICATION_PREFS);
   const [vapidPublicKey, setVapidPublicKey] = useState<string | null>(null);
@@ -123,8 +125,10 @@ export default function NotificationsModal({
         setActiveSub(true);
         setLocalEnabled(true);
         try { window.localStorage.setItem("mailmind_notifications_enabled", "1"); } catch { /* ignore */ }
+        onSubscriptionChange?.(true);
         setFeedback("Notifications enabled.");
       } else {
+        onSubscriptionChange?.(false);
         setFeedback("Notifications enabled for this tab. Background push could not register yet.");
       }
     } catch {
@@ -142,14 +146,17 @@ export default function NotificationsModal({
       const sub = reg ? await reg.pushManager.getSubscription() : null;
       const endpoint = sub?.endpoint ?? "";
       if (sub) await sub.unsubscribe().catch(() => false);
-      await fetch("/api/push/unsubscribe", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ endpoint })
-      });
+      if (endpoint) {
+        await fetch("/api/push/unsubscribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint })
+        });
+      }
       setActiveSub(false);
       setLocalEnabled(false);
       try { window.localStorage.setItem("mailmind_notifications_enabled", "0"); } catch { /* ignore */ }
+      onSubscriptionChange?.(false);
       setFeedback("Notifications disabled for this device.");
     } finally {
       setBusy(false);
@@ -170,7 +177,12 @@ export default function NotificationsModal({
       }
       if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
         const title = "MailMind test notification";
-        const opts = { body: "Notifications are enabled on this device.", tag: "mailmind-test" };
+        const opts = {
+          body: "Notifications are enabled on this device.",
+          icon: "/icon-192.png",
+          badge: "/badge-96.png",
+          tag: "mailmind-test"
+        };
         if ("serviceWorker" in navigator) {
           const reg = await navigator.serviceWorker.ready;
           await reg.showNotification(title, opts);
@@ -295,6 +307,10 @@ export default function NotificationsModal({
             </select>
           </div>
         </div>
+
+        <p className="v2-empty-sm" style={{ marginTop: 8 }}>
+          Keep Quiet hours end at 06:00 or earlier for the 6:30 AM morning summary. Exact deadlines and snoozes still ring during quiet hours.
+        </p>
 
         {feedback && <p className="notif-feedback" role="status">{feedback}</p>}
 

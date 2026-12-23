@@ -58,6 +58,11 @@ public final class Constants {
     // Alert kinds
     public static final String ALERT_KIND_MORNING = "MORNING";
     public static final String ALERT_KIND_DUE = "DUE";
+    public static final String ALERT_KIND_ONE_DAY = "ONE_DAY";
+    public static final String ALERT_KIND_TWO_HOURS = "TWO_HOURS";
+    public static final String ALERT_KIND_AT_DEADLINE = "AT_DEADLINE";
+    public static final String ALERT_KIND_SNOOZE = "SNOOZE";
+    public static final String ALERT_KIND_NEW_DEADLINE = "NEW_DEADLINE";
     public static final String ALERT_KIND_FOLLOWUP = "FOLLOWUP";
 
     // Alarm & notification actions / extras
@@ -69,6 +74,7 @@ public final class Constants {
     public static final String EXTRA_REMINDER_ID = "extra_reminder_id";
     public static final String EXTRA_OFFSET_LABEL = "extra_offset_label";
     public static final String EXTRA_ALERT_KIND = "extra_alert_kind";
+    public static final String EXTRA_SCHEDULED_FOR = "extra_scheduled_for";
     public static final String EXTRA_OPEN_NOTIFICATIONS = "extra_open_notifications";
     public static final String EXTRA_NOTIFICATION_ID = "extra_notification_id";
 }

@@ -37,18 +37,13 @@ export default async function HomePage({
 
       <section className="signin-box" aria-labelledby="signin-title">
         <div className="signin-brand">
-          <svg width="40" height="40" viewBox="0 0 48 48" aria-hidden="true">
-            <rect x="4" y="4" width="40" height="40" rx="12" fill="#3B5BDB" />
-            <rect x="10" y="16" width="28" height="17" rx="3" fill="#FFFFFF" />
-            <path
-              d="M12 19l12 8 12-8"
-              fill="none"
-              stroke="#3B5BDB"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <circle cx="36" cy="15" r="5" fill="#F59E0B" />
+          <svg width="40" height="40" viewBox="0 0 128 128" aria-hidden="true">
+            <rect width="128" height="128" rx="30" fill="#0B0D0C" />
+            <path d="M42 84V44L64 66L86 44V84" fill="none" stroke="#35C985" strokeWidth="11" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M27 52C22.5 59.5 22.5 68.5 27 76" fill="none" stroke="#FFFFFF" strokeWidth="6.5" strokeLinecap="round" />
+            <path d="M17 44C10 56 10 72 17 84" fill="none" stroke="#FFFFFF" strokeWidth="6.5" strokeLinecap="round" />
+            <path d="M101 52C105.5 59.5 105.5 68.5 101 76" fill="none" stroke="#FFFFFF" strokeWidth="6.5" strokeLinecap="round" />
+            <path d="M111 44C118 56 118 72 111 84" fill="none" stroke="#FFFFFF" strokeWidth="6.5" strokeLinecap="round" />
           </svg>
           <span className="signin-brand-name">MailMind</span>
         </div>

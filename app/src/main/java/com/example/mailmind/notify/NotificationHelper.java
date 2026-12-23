@@ -193,6 +193,12 @@ public final class NotificationHelper {
         if (Constants.ALERT_KIND_FOLLOWUP.equals(alertKind)) {
             return "MailMind · Completed?";
         }
+        if (Constants.ALERT_KIND_SNOOZE.equals(alertKind)) {
+            return "MailMind · Snoozed " + category;
+        }
+        if (Constants.ALERT_KIND_NEW_DEADLINE.equals(alertKind)) {
+            return "MailMind · New " + category;
+        }
         return "MailMind · " + category + " Due";
     }
 

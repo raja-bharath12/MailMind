@@ -43,13 +43,14 @@ public class EditReminderActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        EdgeToEdge.enable(this);
+        com.example.mailmind.ui.common.SystemBarHelper.enableWhiteGestureBar(this);
         binding = ActivityEditReminderBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.editRoot, (view, windowInsets) -> {
             Insets insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
-            view.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+            view.setPadding(insets.left, insets.top, insets.right, 0);
+            com.example.mailmind.ui.common.SystemBarHelper.setBottomInsetMargin(view, insets.bottom);
             return WindowInsetsCompat.CONSUMED;
         });
 

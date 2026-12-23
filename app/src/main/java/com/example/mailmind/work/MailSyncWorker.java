@@ -157,12 +157,12 @@ public class MailSyncWorker extends Worker {
                                 && (analyzed.priority == PriorityScorer.Priority.HIGH
                                 || analyzed.deadlineMillis - now <= Constants.OFFSET_ONE_DAY_MS)
                                 && NotificationDedupStore.markAndCheckFirst(
-                                appContext, analyzed.id, Constants.ALERT_KIND_DUE, analyzed.deadlineMillis)) {
+                                appContext, analyzed.id, Constants.ALERT_KIND_NEW_DEADLINE, analyzed.deadlineMillis)) {
                             String dueLabel = DateUtils.formatDeadline(analyzed.deadlineMillis, now);
                             NotificationHelper.showWhatsAppStyleNotification(
                                     appContext,
                                     analyzed,
-                                    Constants.ALERT_KIND_DUE,
+                                    Constants.ALERT_KIND_NEW_DEADLINE,
                                     "New deadline · " + dueLabel
                             );
                         }

@@ -544,6 +544,33 @@ test("scheduler: quiet hours wrap, skips DONE/needsReview/snoozed/stale, fires d
     }).length,
     0
   );
+
+  // Quiet hours bypass: snooze wake-up & exact deadline still alert during 22:00-06:00
+  const lateDeadline = zonedDateTimeToUtcMillis(2026, 12, 24, 23, 55, "Asia/Kolkata")!;
+  const lateNow = zonedDateTimeToUtcMillis(2026, 12, 24, 23, 56, "Asia/Kolkata")!;
+  const lateDue = findDueScheduledEvents({
+    deadlineMillis: lateDeadline,
+    hasTime: true,
+    customRemindAtMillis: 0,
+    status: "ACTIVE",
+    needsReview: false,
+    timeZone: "Asia/Kolkata",
+    nowMillis: lateNow,
+    prefs: DEFAULT_NOTIFICATION_PREFS
+  });
+  assert.ok(lateDue.some((e) => e.eventType === "AT_DEADLINE"));
+
+  const snoozeDue = findDueScheduledEvents({
+    deadlineMillis: lateDeadline + 3600_000,
+    hasTime: true,
+    customRemindAtMillis: lateNow,
+    status: "ACTIVE",
+    needsReview: false,
+    timeZone: "Asia/Kolkata",
+    nowMillis: lateNow,
+    prefs: DEFAULT_NOTIFICATION_PREFS
+  });
+  assert.ok(snoozeDue.some((e) => e.eventType === "AT_DEADLINE" && e.timeLabel.includes("Snoozed")));
 });
 
 test("Phase 2: rankTopTasks orders by urgency, consequence, sender, and effort with reasons", () => {

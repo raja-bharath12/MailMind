@@ -106,14 +106,15 @@ public class HomeActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        EdgeToEdge.enable(this);
+        com.example.mailmind.ui.common.SystemBarHelper.enableWhiteGestureBar(this);
         binding = ActivityHomeBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
 
         ViewCompat.setOnApplyWindowInsetsListener(binding.drawerLayout, (view, windowInsets) -> {
             Insets insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
-            binding.homeRoot.setPadding(insets.left, insets.top, insets.right, insets.bottom);
-            binding.workDoneDrawerPanel.setPadding(0, insets.top, insets.right, insets.bottom);
+            binding.homeRoot.setPadding(insets.left, insets.top, insets.right, 0);
+            binding.workDoneDrawerPanel.setPadding(0, insets.top, insets.right, 0);
+            com.example.mailmind.ui.common.SystemBarHelper.setBottomInsetMargin(binding.drawerLayout, insets.bottom);
             return WindowInsetsCompat.CONSUMED;
         });
 
@@ -124,6 +125,7 @@ public class HomeActivity extends AppCompatActivity {
         }
 
         requestNotificationPermissionIfNeeded();
+        requestExactAlarmGuidanceIfNeeded();
         setupHeader();
         setupTabs();
         setupRecyclerView();
@@ -208,6 +210,36 @@ public class HomeActivity extends AppCompatActivity {
                 != PackageManager.PERMISSION_GRANTED) {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS);
         }
+    }
+
+    private void requestExactAlarmGuidanceIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return;
+        }
+        android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(ALARM_SERVICE);
+        if (am == null || am.canScheduleExactAlarms()) {
+            return;
+        }
+        android.content.SharedPreferences prefs = getSharedPreferences(Constants.PREFS_SESSION, MODE_PRIVATE);
+        if (prefs.getBoolean("exact_alarm_prompted", false)) {
+            return;
+        }
+        prefs.edit().putBoolean("exact_alarm_prompted", true).apply();
+        Snackbar.make(
+                        binding.homeRoot,
+                        "Allow Alarms & reminders so alerts fire on time.",
+                        Snackbar.LENGTH_LONG
+                )
+                .setAction("Settings", v -> {
+                    try {
+                        Intent intent = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                        intent.setData(android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(intent);
+                    } catch (Exception ignored) {
+                        // Device settings screen unavailable.
+                    }
+                })
+                .show();
     }
 
     private void setupHeader() {

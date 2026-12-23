@@ -14,9 +14,10 @@ import {
   toYmdWithOffset
 } from "@/lib/categories";
 import { ensureSchemaUpgrades, getSql } from "@/lib/db";
+import { DEFAULT_NOTIFICATION_PREFS, isWithinQuietHours, type NotificationPrefs } from "@/lib/notify_schedule";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
-import { formatShortDateInZone, formatTimeInZone, isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
+import { formatShortDateInZone, formatTimeInZone, getZonedParts, isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
 import type { AlertKind, NotificationDTO, Priority, SourceType, TaskCategory } from "@/lib/types";
 
 const FOLLOWUP_DELAY_MS = 15 * 60 * 1000;
@@ -70,13 +71,42 @@ export async function POST(request: NextRequest) {
   const todayStart = startOfDayWithOffset(now, tzOffset, userTimeZone);
   const todayYmd = toYmdWithOffset(now, tzOffset, userTimeZone);
   const tomorrowYmd = toYmdWithOffset(todayStart + DAY_MS, tzOffset, userTimeZone);
+  const localNowHour = getZonedParts(now, userTimeZone).hour;
 
-  // Never send alerts for low-confidence "Needs review" reminders.
+  const prefRows = (await sql`
+    SELECT * FROM notification_prefs WHERE user_id = ${user.id} LIMIT 1
+  `) as Record<string, unknown>[];
+  const prefs: NotificationPrefs = prefRows.length === 0
+    ? DEFAULT_NOTIFICATION_PREFS
+    : {
+        morningEnabled: Boolean(prefRows[0].morning_enabled),
+        oneDayEnabled: Boolean(prefRows[0].one_day_enabled),
+        twoHoursEnabled: Boolean(prefRows[0].two_hours_enabled),
+        atDeadlineEnabled: Boolean(prefRows[0].at_deadline_enabled),
+        followupEnabled: Boolean(prefRows[0].followup_enabled),
+        newMailEnabled: Boolean(prefRows[0].new_mail_enabled),
+        quietStartHour: Number(prefRows[0].quiet_start_hour ?? 22),
+        quietEndHour: Number(prefRows[0].quiet_end_hour ?? 6),
+        hideLockDetails: Boolean(prefRows[0].hide_lock_details)
+      };
+  const inQuietHours = isWithinQuietHours(localNowHour, prefs.quietStartHour, prefs.quietEndHour);
+
+  // Skip alerts already delivered via Web Push/FCM in the last 18 hours so open tabs don't duplicate them.
+  const recentPushRows = (await sql`
+    SELECT reminder_id, event_type FROM notification_log
+    WHERE user_id = ${user.id} AND sent_at >= ${now - 18 * 60 * 60 * 1000}
+  `) as Array<{ reminder_id: number; event_type: string }>;
+  const pushedEventKeys = new Set<string>(
+    recentPushRows.map((row) => `${Number(row.reminder_id)}:${String(row.event_type)}`)
+  );
+
+  // Never send alerts for low-confidence "Needs review" or cancelled reminders.
   const active = (await sql`
     SELECT * FROM reminders
     WHERE user_id = ${user.id}
       AND status = 'ACTIVE'
       AND COALESCE(needs_review, FALSE) = FALSE
+      AND COALESCE(is_cancelled, FALSE) = FALSE
   `) as Record<string, unknown>[];
 
   const triggered: NotificationDTO[] = [];
@@ -109,22 +139,32 @@ export async function POST(request: NextRequest) {
     const alreadyAlertedToday = notifiedMainAt > 0 && toYmdWithOffset(notifiedMainAt, tzOffset, userTimeZone) === todayYmd;
     const snoozePending = customAt > now;
     const timeSuffix = hasTime ? ` (${formatTimeInZone(deadlineMillis, userTimeZone, tzOffset)})` : "";
+    const displayTitle = prefs.hideLockDetails ? "MailMind reminder" : title;
+    const displaySender = prefs.hideLockDetails ? "" : sender;
+    const snoozeDueNow = customAt > 0 && customAt <= now && now - customAt <= 15 * 60 * 1000;
+    const exactDeadlineNow = hasTime && prefs.atDeadlineEnabled && deadlineMillis <= now && now - deadlineMillis <= 15 * 60 * 1000;
+    const pushedTodayMain =
+      pushedEventKeys.has(`${id}:MORNING`) ||
+      pushedEventKeys.has(`${id}:AT_DEADLINE`) ||
+      pushedEventKeys.has(`${id}:TWO_HOURS`);
 
     if (isSecurity && deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS) {
       if (!alreadyAlertedToday && !snoozePending) {
-        const message = `Security alert${sender ? ` from ${sender}` : ""}: "${title}". Review immediately and ignore if recognized.`;
+        const message = prefs.hideLockDetails
+          ? "Security alert · Open MailMind to review."
+          : `Security alert${sender ? ` from ${sender}` : ""}: "${title}". Review immediately and ignore if recognized.`;
         await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
           INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
-          VALUES (${user.id}, ${id}, 'DUE', ${title}, ${sender}, ${sourceType}, 'HIGH', ${message}, ${deadlineMillis}, ${now}, FALSE)
+          VALUES (${user.id}, ${id}, 'DUE', ${displayTitle}, ${displaySender}, ${sourceType}, 'HIGH', ${message}, ${deadlineMillis}, ${now}, FALSE)
           RETURNING *
         `) as Record<string, unknown>[];
         triggered.push({
           id: Number(rows[0].id),
           reminderId: id,
           kind: "DUE",
-          title,
-          sender,
+          title: displayTitle,
+          sender: displaySender,
           sourceType,
           priority: "HIGH",
           message,
@@ -137,22 +177,24 @@ export async function POST(request: NextRequest) {
     }
 
     if (isDayBeforeType && deadlineMillis < todayStart && deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS) {
-      if (!alreadyAlertedToday && !snoozePending) {
+      if (!inQuietHours && !alreadyAlertedToday && !snoozePending) {
         const daysOverdue = getBillingDaysOverdue(deadlineMillis, now, tzOffset, userTimeZone);
         const dueLabel = formatShortDateInZone(deadlineMillis, userTimeZone, tzOffset);
-        const message = `${subLabel} overdue by ${daysOverdue} day${daysOverdue === 1 ? "" : "s"} (due ${dueLabel}). Please check "${title}"${sender ? ` — ${sender}` : ""}.`;
+        const message = prefs.hideLockDetails
+          ? `${subLabel} overdue by ${daysOverdue} day${daysOverdue === 1 ? "" : "s"} · Tap to view details.`
+          : `${subLabel} overdue by ${daysOverdue} day${daysOverdue === 1 ? "" : "s"} (due ${dueLabel}). Please check "${title}"${sender ? ` — ${sender}` : ""}.`;
         await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
           INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
-          VALUES (${user.id}, ${id}, 'DUE', ${title}, ${sender}, ${sourceType}, 'HIGH', ${message}, ${deadlineMillis}, ${now}, FALSE)
+          VALUES (${user.id}, ${id}, 'DUE', ${displayTitle}, ${displaySender}, ${sourceType}, 'HIGH', ${message}, ${deadlineMillis}, ${now}, FALSE)
           RETURNING *
         `) as Record<string, unknown>[];
         triggered.push({
           id: Number(rows[0].id),
           reminderId: id,
           kind: "DUE",
-          title,
-          sender,
+          title: displayTitle,
+          sender: displaySender,
           sourceType,
           priority: "HIGH",
           message,
@@ -165,20 +207,22 @@ export async function POST(request: NextRequest) {
     }
 
     if (isDayBeforeType && dueYmd === tomorrowYmd) {
-      if (!alreadyAlertedToday && !snoozePending) {
-        const message = `Tomorrow${timeSuffix} · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`;
+      if (prefs.oneDayEnabled && !inQuietHours && !alreadyAlertedToday && !snoozePending && !pushedEventKeys.has(`${id}:ONE_DAY`)) {
+        const message = prefs.hideLockDetails
+          ? `Tomorrow${timeSuffix} · ${subLabel}. Tap to view details.`
+          : `Tomorrow${timeSuffix} · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`;
         await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
           INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
-          VALUES (${user.id}, ${id}, 'MORNING', ${title}, ${sender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
+          VALUES (${user.id}, ${id}, 'MORNING', ${displayTitle}, ${displaySender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
           RETURNING *
         `) as Record<string, unknown>[];
         triggered.push({
           id: Number(rows[0].id),
           reminderId: id,
           kind: "MORNING",
-          title,
-          sender,
+          title: displayTitle,
+          sender: displaySender,
           sourceType,
           priority,
           message,
@@ -190,25 +234,32 @@ export async function POST(request: NextRequest) {
       continue;
     }
 
-    if (dueYmd === todayYmd) {
-      if (!alreadyAlertedToday && !snoozePending) {
+    if (dueYmd === todayYmd || snoozeDueNow) {
+      const canFireMain = snoozeDueNow || exactDeadlineNow || (!inQuietHours && prefs.morningEnabled);
+      if (canFireMain && !alreadyAlertedToday && !snoozePending && !pushedTodayMain) {
         const kind: AlertKind = "DUE";
-        const message = isDayBeforeType
-          ? `Due today${timeSuffix} · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`
-          : `Due today${timeSuffix}: "${title}"${sender ? ` (${sender})` : ""}.`;
+        const message = prefs.hideLockDetails
+          ? snoozeDueNow
+            ? "Snoozed reminder · Tap to view details."
+            : `Due today${timeSuffix} · Tap to view details.`
+          : snoozeDueNow
+            ? `Snoozed reminder${timeSuffix}: "${title}"${sender ? ` (${sender})` : ""}.`
+            : isDayBeforeType
+              ? `Due today${timeSuffix} · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`
+              : `Due today${timeSuffix}: "${title}"${sender ? ` (${sender})` : ""}.`;
 
         await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
           INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
-          VALUES (${user.id}, ${id}, ${kind}, ${title}, ${sender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
+          VALUES (${user.id}, ${id}, ${kind}, ${displayTitle}, ${displaySender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
           RETURNING *
         `) as Record<string, unknown>[];
         triggered.push({
           id: Number(rows[0].id),
           reminderId: id,
           kind,
-          title,
-          sender,
+          title: displayTitle,
+          sender: displaySender,
           sourceType,
           priority,
           message,
@@ -217,30 +268,41 @@ export async function POST(request: NextRequest) {
           isRead: false
         });
       }
+    }
 
-      const followAt = Math.max(deadlineMillis, customAt) + FOLLOWUP_DELAY_MS;
-      if (hasTime && followupEnabled && followAt <= now && notifiedFollowupAt < followAt) {
-        const message = buildFollowupQuestion(category, title);
-        await sql`UPDATE reminders SET notified_followup_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
-        const rows = (await sql`
-          INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
-          VALUES (${user.id}, ${id}, 'FOLLOWUP', ${title}, ${sender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
-          RETURNING *
-        `) as Record<string, unknown>[];
-        triggered.push({
-          id: Number(rows[0].id),
-          reminderId: id,
-          kind: "FOLLOWUP",
-          title,
-          sender,
-          sourceType,
-          priority,
-          message,
-          deadlineMillis,
-          firedAtMillis: now,
-          isRead: false
-        });
-      }
+    // Check follow-up outside `dueYmd === todayYmd` so late-night deadlines still ask after midnight.
+    const followAt = Math.max(deadlineMillis, customAt) + FOLLOWUP_DELAY_MS;
+    if (
+      hasTime &&
+      prefs.followupEnabled &&
+      !inQuietHours &&
+      followAt <= now &&
+      followAt >= todayStart - DAY_MS &&
+      notifiedFollowupAt < followAt &&
+      !pushedEventKeys.has(`${id}:FOLLOWUP`)
+    ) {
+      const message = prefs.hideLockDetails
+        ? "Completed? Open MailMind to mark done or snooze."
+        : buildFollowupQuestion(category, title);
+      await sql`UPDATE reminders SET notified_followup_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
+      const rows = (await sql`
+        INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
+        VALUES (${user.id}, ${id}, 'FOLLOWUP', ${displayTitle}, ${displaySender}, ${sourceType}, ${priority}, ${message}, ${deadlineMillis}, ${now}, FALSE)
+        RETURNING *
+      `) as Record<string, unknown>[];
+      triggered.push({
+        id: Number(rows[0].id),
+        reminderId: id,
+        kind: "FOLLOWUP",
+        title: displayTitle,
+        sender: displaySender,
+        sourceType,
+        priority,
+        message,
+        deadlineMillis,
+        firedAtMillis: now,
+        isRead: false
+      });
     }
   }
 

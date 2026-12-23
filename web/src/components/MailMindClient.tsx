@@ -168,6 +168,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const initialBuildIdRef = useRef<string | null>(null);
   const notifiedBuildRef = useRef<string | null>(null);
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Live All Mail state (loaded lazily when Inbox -> All mail opens)
   const [mailItems, setMailItems] = useState<MailMessageItem[]>([]);
@@ -313,25 +314,28 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         if (browserNotifsAllowed && typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
           for (const n of data.triggered) {
             const titleText = `MailMind · ${n.title}`;
-            const opts = { body: n.message, tag: `mailmind-${n.id}`, data: { reminderId: n.reminderId } };
+            const opts = {
+              body: n.message,
+              icon: "/icon-192.png",
+              badge: "/badge-96.png",
+              tag: `mailmind-${n.id}`,
+              data: { reminderId: n.reminderId }
+            };
             if ("serviceWorker" in navigator) {
               navigator.serviceWorker.ready
                 .then((reg) => reg.showNotification(titleText, opts))
-                .catch(() => {
-                  const fallback = new Notification(titleText, { body: n.message });
-                  fallback.onclick = () => {
-                    window.focus();
-                    if (n.reminderId) setPendingFocusId(n.reminderId);
-                    fallback.close();
-                  };
-                });
+                .catch(() => undefined);
             } else {
-              const notif = new Notification(titleText, { body: n.message });
-              notif.onclick = () => {
-                window.focus();
-                if (n.reminderId) setPendingFocusId(n.reminderId);
-                notif.close();
-              };
+              try {
+                const notif = new Notification(titleText, { body: n.message, icon: "/icon-192.png" });
+                notif.onclick = () => {
+                  window.focus();
+                  if (n.reminderId) setPendingFocusId(n.reminderId);
+                  notif.close();
+                };
+              } catch {
+                // Mobile browsers require ServiceWorkerRegistration.showNotification.
+              }
             }
           }
         }
@@ -738,7 +742,14 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
     const notifyWebUpdate = (nextBuildId: string, nextVersion: string) => {
       setUpdateAvailable({ buildId: nextBuildId, version: nextVersion });
+      let allowed = true;
+      try {
+        allowed = window.localStorage.getItem("mailmind_notifications_enabled") !== "0";
+      } catch {
+        allowed = true;
+      }
       if (
+        allowed &&
         notifiedBuildRef.current !== nextBuildId &&
         typeof window !== "undefined" &&
         "Notification" in window &&
@@ -748,6 +759,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         const title = "MailMind update available";
         const opts = {
           body: "A new version of MailMind is ready. Tap to update.",
+          icon: "/icon-192.png",
+          badge: "/badge-96.png",
           tag: "mailmind-app-update",
           data: { kind: "app_update", url: "/" }
         };
@@ -903,15 +916,19 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     }
 
     // Only poll every 30s when Web Push is NOT active on this device.
-    let timer: ReturnType<typeof setInterval> | null = null;
+    let cancelled = false;
     void getActivePushEndpoint().then((ep) => {
-      if (!ep) {
-        timer = setInterval(() => void checkAlerts(), 30_000);
-      }
+      if (cancelled || ep) return;
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      pollTimerRef.current = setInterval(() => void checkAlerts(), 30_000);
     });
 
     return () => {
-      if (timer) clearInterval(timer);
+      cancelled = true;
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
       clearInterval(versionTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("focus", onFocus);
@@ -1390,7 +1407,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       {/* Desktop Top Bar (matching New desktop layout.png) */}
       <header className="v2-topbar">
         <div className="v2-topbar-left">
-          <button type="button" className="v2-brand" onClick={() => setTab("today")}>
+          <button type="button" className="v2-brand" onClick={() => setTab("today")} style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <img src="/icon.svg?v=3" alt="" width={26} height={26} style={{ borderRadius: 7, flexShrink: 0 }} />
             MailMind
           </button>
           <nav className="v2-nav" aria-label="Primary navigation">
@@ -2229,6 +2247,16 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       <NotificationsModal
         open={notifSettingsOpen}
         onClose={() => setNotifSettingsOpen(false)}
+        onSubscriptionChange={(hasPushSub) => {
+          if (hasPushSub) {
+            if (pollTimerRef.current) {
+              clearInterval(pollTimerRef.current);
+              pollTimerRef.current = null;
+            }
+          } else if (!pollTimerRef.current) {
+            pollTimerRef.current = setInterval(() => void checkAlerts(), 30_000);
+          }
+        }}
       />
 
       {updateAvailable && (

@@ -41,12 +41,14 @@ public class AlarmReceiver extends BroadcastReceiver {
                 if (Constants.ACTION_REMINDER_TRIGGER.equals(action)) {
                     String alertKind = intent.getStringExtra(Constants.EXTRA_ALERT_KIND);
                     String offsetLabel = intent.getStringExtra(Constants.EXTRA_OFFSET_LABEL);
+                    long scheduledFor = intent.getLongExtra(Constants.EXTRA_SCHEDULED_FOR, 0L);
                     handleTrigger(
                             appContext,
                             dao,
                             reminderId,
                             alertKind == null ? Constants.ALERT_KIND_DUE : alertKind,
-                            offsetLabel == null ? "" : offsetLabel
+                            offsetLabel == null ? "" : offsetLabel,
+                            scheduledFor
                     );
                 } else if (Constants.ACTION_MARK_DONE.equals(action)) {
                     long now = System.currentTimeMillis();
@@ -93,7 +95,8 @@ public class AlarmReceiver extends BroadcastReceiver {
             ReminderDao dao,
             long reminderId,
             String alertKind,
-            String offsetLabel
+            String offsetLabel,
+            long scheduledForMillis
     ) {
         ReminderItem item = dao.getByIdSync(reminderId);
         if (item == null || item.status != ReminderItem.Status.ACTIVE) {
@@ -101,8 +104,10 @@ public class AlarmReceiver extends BroadcastReceiver {
         }
 
         long now = System.currentTimeMillis();
-        // Deduplicate against server-sent FCM alerts so the same reminder event never fires twice.
-        if (!NotificationDedupStore.markAndCheckFirst(appContext, item.id, alertKind, now)) {
+        long dedupTimestamp = scheduledForMillis > 0L ? scheduledForMillis : now;
+        // Deduplicate using the intended trigger timestamp and distinct alert kind so
+        // nearby reminders (e.g. new-deadline sync vs exact deadline alarm) never collide.
+        if (!NotificationDedupStore.markAndCheckFirst(appContext, item.id, alertKind, dedupTimestamp)) {
             return;
         }
         String dueLabel = DateUtils.formatDeadline(item.deadlineMillis, now);
@@ -111,6 +116,9 @@ public class AlarmReceiver extends BroadcastReceiver {
             messageBody = TaskTypeClassifier.buildMorningMessage(item.taskCategory, item.title, dueLabel);
         } else if (Constants.ALERT_KIND_FOLLOWUP.equals(alertKind)) {
             messageBody = TaskTypeClassifier.buildCompletionCheckQuestion(item.taskCategory, item.title);
+        } else if (Constants.ALERT_KIND_SNOOZE.equals(alertKind)) {
+            messageBody = "Snoozed reminder · Due " + dueLabel
+                    + (item.sender.isEmpty() ? "" : " (" + item.sender + ")");
         } else {
             messageBody = (offsetLabel.isEmpty() ? "Due " : offsetLabel + " · Due ")
                     + dueLabel
