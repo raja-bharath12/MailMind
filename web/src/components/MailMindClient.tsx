@@ -1,19 +1,22 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DAY_MS,
-  getBillingSubLabel,
+  extractAmount,
   getCategoryGroup,
-  isDayBeforeAlertCandidate,
-  isSecurityAlertText,
   matchesStudentTag,
   mergeDuplicateItems,
-  shouldKeepActiveReminder,
-  startOfDayWithOffset,
-  toYmdWithOffset
+  shouldKeepActiveReminder
 } from "@/lib/categories";
-import { formatYmdInZone, startOfDayInZone } from "@/lib/timezone";
+import { rankTopTasks } from "@/lib/prioritize";
+import {
+  addDaysToYmd,
+  formatYmdInZone,
+  getZonedParts,
+  startOfDayInZone
+} from "@/lib/timezone";
 import type {
   NotificationDTO,
   Priority,
@@ -23,6 +26,8 @@ import type {
   TaskCategory
 } from "@/lib/types";
 import AddReminderModal from "./AddReminderModal";
+import CalendarView from "./CalendarView";
+import ConnectionsView from "./ConnectionsView";
 import {
   cleanDisplayText,
   colorIntToHex,
@@ -32,24 +37,16 @@ import {
   fmtDateOrDateTime,
   fmtLastSynced,
   fmtShortDate,
-  fmtTodayHeader,
+  fmtWeekdayDate,
   formatGmailLabel,
   getBrowserTimeZone,
   getGmailUrl,
   GMAIL_API_LIBRARY_URL,
-  SYNC_ERROR_COPY,
-  toYmd
+  shortAccountLabel,
+  SYNC_ERROR_COPY
 } from "./format";
-import MailViewerModal from "./MailViewerModal";
+import { AddAccountConsentModal, ConsentGate, SenderRulesModal } from "./Modals";
 import NotificationsModal, { getActivePushEndpoint } from "./NotificationsModal";
-import {
-  AddAccountConsentModal,
-  ConsentGate,
-  MoreSheet,
-  SenderRulesModal
-} from "./Modals";
-import { RightRailPanels } from "./NeedsReviewPanel";
-import NextDeadlineHero from "./NextDeadlineHero";
 import ReminderDetailPanel from "./ReminderDetailPanel";
 import ReminderRow from "./ReminderRow";
 import type {
@@ -57,12 +54,40 @@ import type {
   MailAccountOption,
   MailDetailState,
   MailMessageItem,
-  SenderRuleItem,
-  WorkDoneResponse
+  SenderRuleItem
 } from "./types_ui";
-import WorkDoneDrawer from "./WorkDoneDrawer";
 
-type TabKey = "today" | "upcoming" | "review" | "bills" | "done" | "notifications" | "mail";
+// Lazy-load heavy chart, analytics, and mail preview bundles only when rendered.
+const TodayRightCharts = dynamic(() => import("./TodayRightCharts"), {
+  ssr: false,
+  loading: () => (
+    <div className="today-charts-col">
+      <div className="v2-card"><p className="v2-empty-sm">Loading charts…</p></div>
+    </div>
+  )
+});
+
+const InsightsView = dynamic(() => import("./InsightsView"), {
+  ssr: false,
+  loading: () => (
+    <div className="v2-card v2-empty-card">
+      <h3>Loading insights…</h3>
+      <p className="v2-empty-sm">Preparing charts from your saved data.</p>
+    </div>
+  )
+});
+
+const MailViewerModal = dynamic(() => import("./MailViewerModal"), {
+  ssr: false
+});
+
+type BeforeInstallPromptEvent = Event & {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+};
+
+type MainTab = "today" | "inbox" | "calendar" | "insights" | "connections";
+type InboxSubTab = "tasks" | "review" | "bills" | "alerts" | "done" | "mail";
 
 const STUDENT_TAGS: Array<{ key: StudentTag; label: string }> = [
   { key: "ALL", label: "All" },
@@ -72,11 +97,36 @@ const STUDENT_TAGS: Array<{ key: StudentTag; label: string }> = [
   { key: "BILLS", label: "Bills" }
 ];
 
+const PAGE_SIZE = 20;
+
+function getGreeting(nowMs: number, timeZone: string, name: string): string {
+  const hour = getZonedParts(nowMs, timeZone).hour;
+  const part = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+  const first = name.trim().split(/\s+/)[0] || "";
+  return first ? `${part}, ${first}` : part;
+}
+
+function getSourcePhrase(r: ReminderDTO, primaryEmail: string): string {
+  if (r.sourceType === "SMS") return "From SMS notification";
+  if (r.sourceType === "MANUAL") return "Added manually";
+  const label = shortAccountLabel(r.sourceType, r.sourceId, primaryEmail);
+  if (label === "College") return "From college mail";
+  if (label === "Personal") return "From personal mail";
+  return `From ${label} mail`;
+}
+
 export default function MailMindClient({ user }: { user: SessionUser }) {
-  const [tab, setTab] = useState<TabKey>("today");
+  const [tab, setTab] = useState<MainTab>("today");
+  const [inboxSub, setInboxSub] = useState<InboxSubTab>("tasks");
   const [studentTag, setStudentTag] = useState<StudentTag>("ALL");
-  const [timeZone, setTimeZone] = useState<string>(() => user.timezone && user.timezone !== "UTC" ? user.timezone : getBrowserTimeZone());
+  const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
+  const [timeZone, setTimeZone] = useState<string>(() =>
+    user.timezone && user.timezone !== "UTC" ? user.timezone : getBrowserTimeZone()
+  );
+
   const [reminders, setReminders] = useState<ReminderDTO[]>([]);
+  const [remindersLoaded, setRemindersLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
   const [toasts, setToasts] = useState<NotificationDTO[]>([]);
   const [syncing, setSyncing] = useState(false);
@@ -102,21 +152,23 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
   const [pendingFocusId, setPendingFocusId] = useState<number | null>(null);
   const [selectedReminderId, setSelectedReminderId] = useState<number | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
-  const [userMenuOpen, setUserMenuOpen] = useState(false);
-  const [chartRange, setChartRange] = useState<"day" | "month" | "year">("day");
-  const [chartValue, setChartValue] = useState(() => toYmd(Date.now(), getBrowserTimeZone()));
-  const [workDone, setWorkDone] = useState<WorkDoneResponse | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [dark, setDark] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
-  const autoSyncedRef = useRef(false);
-  const stopSyncRef = useRef(false);
-  const syncRunningRef = useRef(false);
-  const avatarWrapRef = useRef<HTMLDivElement | null>(null);
+  const [updateAvailable, setUpdateAvailable] = useState<{ buildId: string; version: string } | null>(null);
+  const [waitingWorker, setWaitingWorker] = useState<ServiceWorker | null>(null);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isStandalone, setIsStandalone] = useState(false);
+  const [appVersionLabel, setAppVersionLabel] = useState("");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateStatusText, setUpdateStatusText] = useState("");
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState("");
+  const [androidVersionName, setAndroidVersionName] = useState("");
+  const initialBuildIdRef = useRef<string | null>(null);
+  const notifiedBuildRef = useRef<string | null>(null);
+  const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
 
-  // Live All Mail state (full bodies never persisted in DB)
+  // Live All Mail state (loaded lazily when Inbox -> All mail opens)
   const [mailItems, setMailItems] = useState<MailMessageItem[]>([]);
   const [mailAccounts, setMailAccounts] = useState<MailAccountOption[]>([]);
   const [mailAccountId, setMailAccountId] = useState<number>(0);
@@ -130,42 +182,38 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [mailDetail, setMailDetail] = useState<MailDetailState | null>(null);
   const [syncResume, setSyncResume] = useState<{ accountIndex: number; pageToken: string | null } | null>(null);
 
+  const autoSyncedRef = useRef(false);
+  const stopSyncRef = useRef(false);
+  const syncRunningRef = useRef(false);
+
   const loadAll = useCallback(async (overrideAccount?: string) => {
     const acct = (overrideAccount ?? activeAccountEmail).trim();
     const browserTz = getBrowserTimeZone();
     const tzOffset = new Date().getTimezoneOffset();
     const common = `tzOffset=${tzOffset}&timezone=${encodeURIComponent(browserTz)}${acct ? `&account=${encodeURIComponent(acct)}` : ""}`;
-    const [rRes, nRes] = await Promise.all([
-      fetch(`/api/reminders?${common}`, { cache: "no-store" }),
-      fetch(`/api/notifications?${common}`, { cache: "no-store" })
-    ]);
-    if (rRes.ok) {
-      const data = (await rRes.json()) as { reminders: ReminderDTO[]; timeZone?: string };
-      setReminders(data.reminders);
-      if (data.timeZone) setTimeZone(data.timeZone);
-    }
-    if (nRes.ok) {
-      const data = (await nRes.json()) as { notifications: NotificationDTO[] };
-      setNotifications(data.notifications);
+    try {
+      const [rRes, nRes] = await Promise.all([
+        fetch(`/api/reminders?${common}`, { cache: "no-store" }),
+        fetch(`/api/notifications?${common}`, { cache: "no-store" })
+      ]);
+      if (rRes.ok) {
+        const data = (await rRes.json()) as { reminders: ReminderDTO[]; timeZone?: string };
+        setReminders(data.reminders);
+        if (data.timeZone) setTimeZone(data.timeZone);
+        setLoadError(null);
+      } else {
+        setLoadError("Could not load saved reminders. Check your connection and retry.");
+      }
+      if (nRes.ok) {
+        const data = (await nRes.json()) as { notifications: NotificationDTO[] };
+        setNotifications(data.notifications);
+      }
+    } catch {
+      setLoadError("Could not load saved reminders. Check your connection and retry.");
+    } finally {
+      setRemindersLoaded(true);
     }
   }, [activeAccountEmail]);
-
-  const loadWorkDone = useCallback(
-    async (range: "day" | "month" | "year", value: string, overrideAccount?: string) => {
-      const acct = (overrideAccount ?? activeAccountEmail).trim();
-      const browserTz = getBrowserTimeZone();
-      const tzOffset = new Date().getTimezoneOffset();
-      const acctParam = acct ? `&account=${encodeURIComponent(acct)}` : "";
-      const res = await fetch(
-        `/api/work-done?range=${range}&value=${encodeURIComponent(value)}&tzOffset=${tzOffset}&timezone=${encodeURIComponent(browserTz)}${acctParam}`,
-        { cache: "no-store" }
-      );
-      if (res.ok) {
-        setWorkDone((await res.json()) as WorkDoneResponse);
-      }
-    },
-    [activeAccountEmail]
-  );
 
   const loadSenderRules = useCallback(async () => {
     try {
@@ -174,7 +222,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       const data = (await res.json()) as { rules?: SenderRuleItem[] };
       setSenderRules(data.rules ?? []);
     } catch {
-      // Ignore transient errors.
+      // Transient fetch failure ignored.
     }
   }, []);
 
@@ -194,10 +242,10 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             ? `Muted "${senderValue}" — future mail from this sender will be skipped.`
             : `Marked "${senderValue}" as always important.`
         );
-        await Promise.all([loadSenderRules(), loadAll(), loadWorkDone(chartRange, chartValue)]);
+        await Promise.all([loadSenderRules(), loadAll()]);
       }
     },
-    [loadSenderRules, loadAll, loadWorkDone, chartRange, chartValue]
+    [loadSenderRules, loadAll]
   );
 
   const deleteSenderRule = useCallback(
@@ -234,51 +282,55 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
   const checkAlerts = useCallback(async (overrideAccount?: string) => {
     const acct = (overrideAccount ?? activeAccountEmail).trim();
-    const res = await fetch("/api/alerts/check", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        tzOffset: new Date().getTimezoneOffset(),
-        timezone: getBrowserTimeZone(),
-        account: acct || undefined
-      })
-    });
-    if (!res.ok) return;
-    const data = (await res.json()) as { triggered: NotificationDTO[] };
-    if (data.triggered.length > 0) {
-      setToasts((prev) => {
-        const seen = new Set(prev.map((x) => x.id));
-        return [...data.triggered.filter((x) => !seen.has(x.id)), ...prev].slice(0, 20);
+    try {
+      const res = await fetch("/api/alerts/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tzOffset: new Date().getTimezoneOffset(),
+          timezone: getBrowserTimeZone(),
+          account: acct || undefined
+        })
       });
-      setNotifications((prev) => {
-        const seen = new Set(prev.map((x) => x.id));
-        return [...data.triggered.filter((x) => !seen.has(x.id)), ...prev];
-      });
-      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
-        for (const n of data.triggered) {
-          const titleText = `MailMind · ${n.title}`;
-          const opts = { body: n.message, tag: `mailmind-${n.id}`, data: { reminderId: n.reminderId } };
-          if ("serviceWorker" in navigator) {
-            navigator.serviceWorker.ready
-              .then((reg) => reg.showNotification(titleText, opts))
-              .catch(() => {
-                const fallback = new Notification(titleText, { body: n.message });
-                fallback.onclick = () => {
-                  window.focus();
-                  if (n.reminderId) setPendingFocusId(n.reminderId);
-                  fallback.close();
-                };
-              });
-          } else {
-            const notif = new Notification(titleText, { body: n.message });
-            notif.onclick = () => {
-              window.focus();
-              if (n.reminderId) setPendingFocusId(n.reminderId);
-              notif.close();
-            };
+      if (!res.ok) return;
+      const data = (await res.json()) as { triggered: NotificationDTO[] };
+      if (data.triggered.length > 0) {
+        setToasts((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...data.triggered.filter((x) => !seen.has(x.id)), ...prev].slice(0, 20);
+        });
+        setNotifications((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...data.triggered.filter((x) => !seen.has(x.id)), ...prev];
+        });
+        if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+          for (const n of data.triggered) {
+            const titleText = `MailMind · ${n.title}`;
+            const opts = { body: n.message, tag: `mailmind-${n.id}`, data: { reminderId: n.reminderId } };
+            if ("serviceWorker" in navigator) {
+              navigator.serviceWorker.ready
+                .then((reg) => reg.showNotification(titleText, opts))
+                .catch(() => {
+                  const fallback = new Notification(titleText, { body: n.message });
+                  fallback.onclick = () => {
+                    window.focus();
+                    if (n.reminderId) setPendingFocusId(n.reminderId);
+                    fallback.close();
+                  };
+                });
+            } else {
+              const notif = new Notification(titleText, { body: n.message });
+              notif.onclick = () => {
+                window.focus();
+                if (n.reminderId) setPendingFocusId(n.reminderId);
+                notif.close();
+              };
+            }
           }
         }
       }
+    } catch {
+      // Ignore background alert poll errors.
     }
   }, [activeAccountEmail]);
 
@@ -424,10 +476,13 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       let estimatedTotal = 0;
       let accountIndex = resume?.accountIndex ?? 0;
       let pageToken: string | null = resume?.pageToken ?? null;
+      let pendingHistoryId: string | null = null;
       let hasMore = true;
+      let hitPageCap = false;
       let batches = 0;
       let consecutiveRetries = 0;
       const MAX_CONSECUTIVE_RETRIES = 5;
+      const MAX_AUTO_PAGES = repairExisting ? 20 : 8; // Cap default scan to ~200 recent mails (~25s).
 
       const sleepWithCancel = async (ms: number, onTick?: (secondsLeft: number) => void) => {
         const end = Date.now() + ms;
@@ -442,7 +497,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       try {
         while (hasMore && !stopSyncRef.current) {
           if (batches > 0 && consecutiveRetries === 0) {
-            await sleepWithCancel(1100);
+            await sleepWithCancel(900);
             if (stopSyncRef.current) break;
           }
 
@@ -457,10 +512,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             estimatedTotal?: number;
             hasMore?: boolean;
             nextPageToken?: string | null;
+            pendingHistoryId?: string | null;
             nextAccountIndex?: number;
             errorCode?: string | null;
             retryAfterSeconds?: number;
             timeZone?: string;
+            incremental?: boolean;
           };
 
           try {
@@ -470,6 +527,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               body: JSON.stringify({
                 accountIndex,
                 pageToken,
+                pendingHistoryId,
                 pageSize: 25,
                 tzOffset: new Date().getTimezoneOffset(),
                 timezone: browserTz,
@@ -545,19 +603,27 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           if ((d.estimatedTotal ?? 0) > estimatedTotal) estimatedTotal = d.estimatedTotal ?? 0;
           hasMore = Boolean(d.hasMore);
           pageToken = d.nextPageToken ?? null;
+          pendingHistoryId = d.pendingHistoryId ?? null;
           accountIndex = d.nextAccountIndex ?? accountIndex + 1;
           setNeedsReconnect(false);
           if (!hasMore) setLastSyncedAt(Date.now());
           setSyncProgress({ scanned: totalScanned, estimated: estimatedTotal, added: totalAdded });
 
-          const estLabel = estimatedTotal > totalScanned ? ` / ~${estimatedTotal}` : "";
-          setStatusMsg(
-            hasMore
-              ? `Scanning mail… ${totalScanned}${estLabel} checked · ${totalAdded} new`
-              : totalAdded > 0 || totalUpdated > 0
-                ? `Synced ${totalScanned} emails · ${totalAdded} new${totalUpdated ? `, ${totalUpdated} updated` : ""}${totalDateChanges ? `, ${totalDateChanges} date change${totalDateChanges === 1 ? "" : "s"}` : ""}`
-                : `Synced ${totalScanned} emails · everything is up to date`
-          );
+          if (hasMore && batches >= MAX_AUTO_PAGES && !repairExisting) {
+            hitPageCap = true;
+            setSyncResume({ accountIndex, pageToken });
+            setStatusMsg(`Synced ${totalScanned} recent emails (${totalAdded} new). Tap Resume for older mail.`);
+            hasMore = false;
+          } else {
+            const estLabel = estimatedTotal > totalScanned ? ` / ~${estimatedTotal}` : "";
+            setStatusMsg(
+              hasMore
+                ? `Scanning mail… ${totalScanned}${estLabel} checked · ${totalAdded} new`
+                : totalAdded > 0 || totalUpdated > 0
+                  ? `${d.incremental ? "Fast sync: " : "Synced "}${totalScanned} emails · ${totalAdded} new${totalUpdated ? `, ${totalUpdated} updated` : ""}${totalDateChanges ? `, ${totalDateChanges} date change${totalDateChanges === 1 ? "" : "s"}` : ""}`
+                  : `${d.incremental ? "Fast sync: " : "Synced "}${totalScanned} emails · everything is up to date`
+            );
+          }
           if ((d.added ?? 0) > 0 || (d.updated ?? 0) > 0 || batches === 1) {
             await loadAll();
           }
@@ -566,7 +632,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         if (stopSyncRef.current && hasMore) {
           setSyncResume({ accountIndex, pageToken });
           setStatusMsg(`Paused after ${totalScanned} emails. Tap Resume anytime.`);
-        } else {
+        } else if (!hitPageCap) {
           setSyncResume(null);
         }
         await loadAll(scopedEmail || undefined);
@@ -581,7 +647,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
   const switchAccount = useCallback(
     async (acct: AccountInfo) => {
-      setUserMenuOpen(false);
       setActiveAccountEmail(acct.email);
       setMailAccountId(acct.id);
       setMailItems([]);
@@ -590,10 +655,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       setStatusMsg("");
       setSyncError(null);
       setNeedsReconnect(Boolean(acct.needs_reconnect));
-      await Promise.all([loadAll(acct.email), loadWorkDone(chartRange, chartValue, acct.email)]);
-      if (tab === "mail") void loadMail({ reset: true, accountId: acct.id });
+      await loadAll(acct.email);
+      if (tab === "inbox" && inboxSub === "mail") {
+        void loadMail({ reset: true, accountId: acct.id });
+      }
     },
-    [loadAll, loadWorkDone, chartRange, chartValue, tab, loadMail]
+    [loadAll, tab, inboxSub, loadMail]
   );
 
   const unlinkAccount = useCallback(
@@ -617,8 +684,115 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     [loadAccounts, activeAccountEmail, switchAccount, loadAll, user.email]
   );
 
+  // Initial load: show saved tasks first, then sync in background only when needed.
   useEffect(() => {
-    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    const standalone =
+      typeof window !== "undefined" &&
+      (window.matchMedia?.("(display-mode: standalone)")?.matches ||
+        Boolean((navigator as { standalone?: boolean }).standalone));
+    setIsStandalone(Boolean(standalone));
+
+    const onBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setInstallPrompt(null);
+      setIsStandalone(true);
+      setUpdateStatusText("MailMind is installed on your Home Screen.");
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+    window.addEventListener("appinstalled", onAppInstalled);
+
+    let swReg: ServiceWorkerRegistration | null = null;
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker
+        .register("/sw.js")
+        .then((reg) => {
+          swReg = reg;
+          swRegRef.current = reg;
+          if (reg.waiting) {
+            setWaitingWorker(reg.waiting);
+            setUpdateAvailable((prev) => prev ?? { buildId: "sw-update", version: "new" });
+          }
+          reg.addEventListener("updatefound", () => {
+            const installing = reg.installing;
+            if (!installing) return;
+            installing.addEventListener("statechange", () => {
+              if (installing.state === "installed" && navigator.serviceWorker.controller) {
+                setWaitingWorker(installing);
+                setUpdateAvailable((prev) => prev ?? { buildId: "sw-update", version: "new" });
+              }
+            });
+          });
+        })
+        .catch(() => undefined);
+    }
+
+    const notifyWebUpdate = (nextBuildId: string, nextVersion: string) => {
+      setUpdateAvailable({ buildId: nextBuildId, version: nextVersion });
+      if (
+        notifiedBuildRef.current !== nextBuildId &&
+        typeof window !== "undefined" &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
+        notifiedBuildRef.current = nextBuildId;
+        const title = "MailMind update available";
+        const opts = {
+          body: "A new version of MailMind is ready. Tap to update.",
+          tag: "mailmind-app-update",
+          data: { kind: "app_update", url: "/" }
+        };
+        if ("serviceWorker" in navigator) {
+          navigator.serviceWorker.ready
+            .then((reg) => reg.showNotification(title, opts))
+            .catch(() => undefined);
+        }
+      }
+    };
+
+    const checkAppVersion = async () => {
+      try {
+        if (swReg) await swReg.update().catch(() => undefined);
+        const res = await fetch("/api/version", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          version?: string;
+          buildId?: string;
+          android?: { downloadUrl?: string; latestVersionName?: string };
+        };
+        const incoming = (data.buildId || "").trim();
+        if (incoming) {
+          setAppVersionLabel(`v${data.version || "1.0.0"} · ${incoming.slice(0, 7)}`);
+        }
+        if (data.android?.downloadUrl?.startsWith("https://")) {
+          setAndroidDownloadUrl(data.android.downloadUrl);
+          setAndroidVersionName(data.android.latestVersionName || "");
+        }
+        if (!incoming) return;
+        if (!initialBuildIdRef.current) {
+          initialBuildIdRef.current = incoming;
+        } else if (incoming !== initialBuildIdRef.current) {
+          notifyWebUpdate(incoming, data.version || "new");
+        }
+      } catch {
+        // Ignore offline/transient version check errors.
+      }
+    };
+    void checkAppVersion();
+    const versionTimer = setInterval(() => void checkAppVersion(), 15 * 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void checkAppVersion();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    try {
+      const savedTheme = window.localStorage.getItem("mailmind_theme");
+      if (savedTheme === "dark") setDark(true);
+    } catch {
+      // Ignore storage access errors.
+    }
+
     const urlParams = new URLSearchParams(window.location.search);
     const linkedEmailParam = (urlParams.get("linkedAccount") ?? "").trim();
     const paramId = Number(urlParams.get("reminderId") ?? "0");
@@ -647,6 +821,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     };
     if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", onSwMessage);
 
+    // Paint saved reminders first.
     void loadAll(linkedEmailParam || undefined);
     void checkAlerts();
     void loadSenderRules();
@@ -674,36 +849,50 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         if (primary) {
           setActiveAccountEmail(primary.email);
           setMailAccountId(primary.id);
-          if (primary.needs_reconnect) setNeedsReconnect(true);
-          const latest = Number(primary.last_sync_millis || 0);
-          setLastSyncedAt(latest);
-          if (latest === 0) await syncGmail(undefined, primary.email);
+          if (primary.needs_reconnect) {
+            setNeedsReconnect(true);
+          } else {
+            // Paint saved tasks immediately, then run a quiet incremental delta sync for new mail automatically.
+            const latest = Number(primary.last_sync_millis || 0);
+            setLastSyncedAt(latest);
+            await syncGmail(undefined, primary.email);
+          }
         }
       })();
     }
 
-    const timer = setInterval(() => void checkAlerts(), 30_000);
+    // Only poll every 30s when Web Push is NOT active on this device.
+    let timer: ReturnType<typeof setInterval> | null = null;
+    void getActivePushEndpoint().then((ep) => {
+      if (!ep) {
+        timer = setInterval(() => void checkAlerts(), 30_000);
+      }
+    });
+
     return () => {
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
+      clearInterval(versionTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+      window.removeEventListener("appinstalled", onAppInstalled);
       if ("serviceWorker" in navigator) navigator.serviceWorker.removeEventListener("message", onSwMessage);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    if (!userMenuOpen) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (avatarWrapRef.current && !avatarWrapRef.current.contains(e.target as Node)) setUserMenuOpen(false);
-    };
-    document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
-  }, [userMenuOpen]);
-
-  useEffect(() => {
     if (!pendingFocusId || reminders.length === 0) return;
     const match = reminders.find((r) => r.id === pendingFocusId);
     if (!match) return;
-    setTab(match.needsReview ? "review" : match.status === "DONE" ? "done" : "today");
+    if (match.needsReview) {
+      setTab("inbox");
+      setInboxSub("review");
+    } else if (match.status === "DONE") {
+      setTab("inbox");
+      setInboxSub("done");
+    } else {
+      setTab("today");
+    }
     setSelectedReminderId(match.id);
     setHighlightedId(match.id);
     setPendingFocusId(null);
@@ -715,18 +904,25 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   }, [pendingFocusId, reminders]);
 
   useEffect(() => {
-    if (drawerOpen) void loadWorkDone(chartRange, chartValue);
-  }, [drawerOpen, chartRange, chartValue, loadWorkDone]);
+    if (tab === "inbox" && inboxSub === "mail" && !mailLoadedOnce && !mailLoading) {
+      void loadMail({ reset: true });
+    }
+  }, [tab, inboxSub, mailLoadedOnce, mailLoading, loadMail]);
 
   useEffect(() => {
-    if (tab === "mail" && !mailLoadedOnce && !mailLoading) void loadMail({ reset: true });
-  }, [tab, mailLoadedOnce, mailLoading, loadMail]);
+    setVisibleCount(PAGE_SIZE);
+  }, [inboxSub, studentTag]);
 
   useEffect(() => {
     if (dark) document.documentElement.setAttribute("data-theme", "dark");
     else document.documentElement.removeAttribute("data-theme");
     document.documentElement.style.colorScheme = dark ? "dark" : "light";
-    const themeHex = dark ? "#0D1526" : "#FFFFFF";
+    try {
+      window.localStorage.setItem("mailmind_theme", dark ? "dark" : "light");
+    } catch {
+      // Ignore storage access errors.
+    }
+    const themeHex = dark ? "#0B1412" : "#F2F6F4";
     const metas = document.querySelectorAll('meta[name="theme-color"]');
     if (metas.length > 0) metas.forEach((m) => m.setAttribute("content", themeHex));
   }, [dark]);
@@ -734,7 +930,10 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   useEffect(() => {
     const update = () => setIsMobile(detectMobileBrowser());
     update();
-    const mq = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 760px) and (pointer: coarse)") : null;
+    const mq =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(max-width: 760px) and (pointer: coarse)")
+        : null;
     if (mq?.addEventListener) {
       mq.addEventListener("change", update);
       return () => mq.removeEventListener("change", update);
@@ -743,7 +942,10 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     return () => window.removeEventListener("resize", update);
   }, []);
 
-  async function patchReminder(id: number, action: "done" | "snooze_1h" | "reopen" | "confirm_task" | "not_deadline" | "not_important") {
+  async function patchReminder(
+    id: number,
+    action: "done" | "snooze_1h" | "reopen" | "confirm_task" | "mark_correct" | "not_deadline" | "not_important"
+  ) {
     const targetTitle = reminders.find((r) => r.id === id)?.title ?? "item";
     const res = await fetch(`/api/reminders/${id}`, {
       method: "PATCH",
@@ -752,7 +954,12 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     });
     if (!res.ok) return;
     if (action === "not_deadline" || action === "not_important") {
-      const data = (await res.json()) as { senderKey?: string; senderDisplay?: string; rejectCount?: number; suggestMute?: boolean };
+      const data = (await res.json()) as {
+        senderKey?: string;
+        senderDisplay?: string;
+        rejectCount?: number;
+        suggestMute?: boolean;
+      };
       setUndoDismiss({ id, title: targetTitle });
       if (data.suggestMute && data.senderKey) {
         setMuteSuggestion({
@@ -764,9 +971,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       await loadSenderRules();
     } else if (action === "reopen" && undoDismiss?.id === id) {
       setUndoDismiss(null);
+    } else if (action === "mark_correct") {
+      setStatusMsg("Saved feedback: marked as correct.");
     }
     setToasts((prev) => prev.filter((t) => t.reminderId !== id));
-    await Promise.all([loadAll(), loadWorkDone(chartRange, chartValue)]);
+    await loadAll();
   }
 
   async function cleanupNoise() {
@@ -777,7 +986,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       setStatusMsg(
         `Cleaned up: ${d.dismissed ?? 0} removed as noise, ${d.movedToReview ?? 0} moved to Needs review, ${d.reclassified ?? 0} re-categorized.`
       );
-      await Promise.all([loadAll(), loadWorkDone(chartRange, chartValue)]);
+      await loadAll();
     } else {
       setStatusMsg("Could not run cleanup right now.");
     }
@@ -791,7 +1000,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     });
     if (res.ok) {
       setStatusMsg("Deadline updated.");
-      await Promise.all([loadAll(), loadWorkDone(chartRange, chartValue)]);
+      await loadAll();
     }
   }
 
@@ -800,7 +1009,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     if (!res.ok) return;
     setToasts((prev) => prev.filter((t) => t.reminderId !== id));
     if (selectedReminderId === id) setSelectedReminderId(null);
-    await Promise.all([loadAll(), loadWorkDone(chartRange, chartValue)]);
+    await loadAll();
   }
 
   async function markAllRead() {
@@ -831,7 +1040,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         followupCheckEnabled: true
       })
     });
-    await Promise.all([loadAll(), loadWorkDone(chartRange, chartValue)]);
+    await loadAll();
   }
 
   async function runOptionalAiTriage(item: ReminderDTO, grantConsent = false) {
@@ -884,93 +1093,141 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const now = Date.now();
   const tzOffset = new Date().getTimezoneOffset();
   const todayStart = startOfDayInZone(now, timeZone);
-  const weekEnd = todayStart + 7 * DAY_MS;
   const todayYmd = formatYmdInZone(now, timeZone);
+  const weekEnd = todayStart + 7 * DAY_MS;
 
-  const reviewItems = reminders
-    .filter((r) => r.status === "ACTIVE" && r.needsReview)
-    .sort((a, b) => a.deadlineMillis - b.deadlineMillis);
-
-  const confirmedActive = reminders.filter(
-    (r) =>
-      r.status === "ACTIVE" &&
-      !r.needsReview &&
-      shouldKeepActiveReminder(
-        getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence),
-        r.deadlineMillis,
-        now,
-        tzOffset,
-        timeZone
-      )
+  const reviewItems = useMemo(
+    () => reminders.filter((r) => r.status === "ACTIVE" && r.needsReview).sort((a, b) => a.deadlineMillis - b.deadlineMillis),
+    [reminders]
   );
 
-  const securityAlerts = confirmedActive
-    .filter((r) => getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence) === "security")
-    .sort((a, b) => b.deadlineMillis - a.deadlineMillis);
-
-  const nonSecurityActive = mergeDuplicateItems(
-    confirmedActive.filter((r) => getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence) !== "security")
+  const confirmedActive = useMemo(
+    () =>
+      reminders.filter(
+        (r) =>
+          r.status === "ACTIVE" &&
+          !r.needsReview &&
+          shouldKeepActiveReminder(
+            getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence),
+            r.deadlineMillis,
+            now,
+            tzOffset,
+            timeZone
+          )
+      ),
+    [reminders, now, tzOffset, timeZone]
   );
 
-  const filteredActive =
-    studentTag === "ALL"
-      ? nonSecurityActive
-      : nonSecurityActive.filter((r) => matchesStudentTag(r, studentTag));
+  const nonSecurityActive = useMemo(
+    () =>
+      mergeDuplicateItems(
+        confirmedActive.filter((r) => getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence) !== "security")
+      ),
+    [confirmedActive]
+  );
 
-  const overdueList = filteredActive
-    .filter((r) => r.deadlineMillis < todayStart || (r.hasTime && r.deadlineMillis < now))
-    .sort((a, b) => a.deadlineMillis - b.deadlineMillis);
+  const filteredActive = useMemo(
+    () => (studentTag === "ALL" ? nonSecurityActive : nonSecurityActive.filter((r) => matchesStudentTag(r, studentTag))),
+    [nonSecurityActive, studentTag]
+  );
 
-  const dueTodayList = filteredActive
-    .filter((r) => !overdueList.some((o) => o.id === r.id) && formatYmdInZone(r.deadlineMillis, timeZone) === todayYmd)
-    .sort((a, b) => a.deadlineMillis - b.deadlineMillis);
+  const overdueList = useMemo(
+    () =>
+      filteredActive
+        .filter((r) => r.deadlineMillis < todayStart || (r.hasTime && r.deadlineMillis < now))
+        .sort((a, b) => a.deadlineMillis - b.deadlineMillis),
+    [filteredActive, todayStart, now]
+  );
 
-  const thisWeekList = filteredActive
-    .filter(
-      (r) =>
-        !overdueList.some((o) => o.id === r.id) &&
-        !dueTodayList.some((t) => t.id === r.id) &&
-        r.deadlineMillis < weekEnd
-    )
-    .sort((a, b) => a.deadlineMillis - b.deadlineMillis);
+  const dueTodayList = useMemo(
+    () =>
+      filteredActive
+        .filter((r) => !overdueList.some((o) => o.id === r.id) && formatYmdInZone(r.deadlineMillis, timeZone) === todayYmd)
+        .sort((a, b) => a.deadlineMillis - b.deadlineMillis),
+    [filteredActive, overdueList, timeZone, todayYmd]
+  );
 
-  const laterList = filteredActive
-    .filter((r) => r.deadlineMillis >= weekEnd)
-    .sort((a, b) => a.deadlineMillis - b.deadlineMillis);
+  const billsList = useMemo(
+    () =>
+      nonSecurityActive
+        .filter((r) => getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence) === "billing")
+        .sort((a, b) => a.deadlineMillis - b.deadlineMillis),
+    [nonSecurityActive]
+  );
 
-  const billsList = nonSecurityActive
-    .filter((r) => getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence) === "billing")
-    .sort((a, b) => a.deadlineMillis - b.deadlineMillis);
+  const doneList = useMemo(
+    () =>
+      reminders
+        .filter((r) => r.status === "DONE")
+        .sort((a, b) => (b.completedAtMillis || b.deadlineMillis) - (a.completedAtMillis || a.deadlineMillis)),
+    [reminders]
+  );
 
-  const doneList = reminders
-    .filter((r) => r.status === "DONE")
-    .sort((a, b) => (b.completedAtMillis || b.deadlineMillis) - (a.completedAtMillis || a.deadlineMillis));
+  const topThree = useMemo(() => rankTopTasks(nonSecurityActive, now, timeZone, 3), [nonSecurityActive, now, timeZone]);
+  const topIds = useMemo(() => new Set(topThree.map((t) => t.reminder.id)), [topThree]);
+  const comingUp = useMemo(
+    () =>
+      nonSecurityActive
+        .filter((r) => !topIds.has(r.id) && !r.isCancelled)
+        .sort((a, b) => a.deadlineMillis - b.deadlineMillis)
+        .slice(0, 5),
+    [nonSecurityActive, topIds]
+  );
 
-  const dateChangedItems = confirmedActive
-    .filter((r) => r.deadlineChangedAt > 0 && r.previousDeadlineMillis > 0)
-    .sort((a, b) => b.deadlineChangedAt - a.deadlineChangedAt);
+  // Real data for Today right-column mini charts (zero fake numbers).
+  const { typeData, weekBars, completedThisWeek } = useMemo(() => {
+    const activeNonCancel = reminders.filter((r) => r.status !== "DISMISSED" && !r.needsReview && !r.isCancelled);
+    let workCount = 0;
+    let billingCount = 0;
+    let otherCount = 0;
+    for (const r of activeNonCancel) {
+      const grp = getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence);
+      if (grp === "work") workCount++;
+      else if (grp === "billing") billingCount++;
+      else otherCount++;
+    }
+    const total = workCount + billingCount + otherCount;
+    const pct = (n: number) => (total === 0 ? 0 : Math.round((n / total) * 100));
+    const tData = [
+      { key: "work", name: "Work", value: workCount, pct: pct(workCount) },
+      { key: "billing", name: "Billing", value: billingCount, pct: pct(billingCount) },
+      { key: "other", name: "Other", value: otherCount, pct: pct(otherCount) }
+    ];
 
-  // Pick next upcoming deadline today (or earliest upcoming if none due later today) for the navy hero card.
-  const heroReminder =
-    dueTodayList[0] ??
-    overdueList[0] ??
-    thisWeekList[0] ??
-    null;
+    const parts = getZonedParts(now, timeZone);
+    const diffFromMon = (parts.weekday + 6) % 7;
+    const monYmd = addDaysToYmd(parts.year, parts.month, parts.day, -diffFromMon);
+    const monStart = startOfDayInZone(Date.UTC(monYmd.year, monYmd.month - 1, monYmd.day, 12, 0, 0), timeZone);
+    const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const bars = dayNames.map((day, idx) => {
+      const dStart = monStart + idx * DAY_MS;
+      const dEnd = dStart + DAY_MS;
+      const count = reminders.filter(
+        (r) => r.status === "DONE" && r.completedAtMillis >= dStart && r.completedAtMillis < dEnd
+      ).length;
+      return { day, count };
+    });
+    return {
+      typeData: tData,
+      weekBars: bars,
+      completedThisWeek: bars.reduce((s, b) => s + b.count, 0)
+    };
+  }, [reminders, now, timeZone]);
 
-  // Exclude hero card from duplicate row display right below it on Today.
-  const todayOverdueRows = heroReminder ? overdueList.filter((r) => r.id !== heroReminder.id) : overdueList;
-  const todayDueRows = heroReminder ? dueTodayList.filter((r) => r.id !== heroReminder.id) : dueTodayList;
-  const todayWeekRows = heroReminder ? thisWeekList.filter((r) => r.id !== heroReminder.id) : thisWeekList;
-
-  // Workload warning when 3+ tasks fall on the same day.
-  const dayCounts = new Map<string, number>();
-  for (const r of filteredActive) {
-    const k = formatYmdInZone(r.deadlineMillis, timeZone);
-    dayCounts.set(k, (dayCounts.get(k) ?? 0) + 1);
-  }
-  const crowdedDay = Array.from(dayCounts.entries())
-    .filter(([k, c]) => c >= 3 && k >= todayYmd)
-    .sort((a, b) => a[0].localeCompare(b[0]))[0] ?? null;
+  // Crowded day warning (3+ tasks on same day).
+  const crowdedDay = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of nonSecurityActive) {
+      if (r.isCancelled) continue;
+      const k = formatYmdInZone(r.deadlineMillis, timeZone);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    return (
+      Array.from(counts.entries())
+        .filter(([k, c]) => c >= 3 && k >= todayYmd)
+        .sort((a, b) => a[0].localeCompare(b[0]))[0] ?? null
+    );
+  }, [nonSecurityActive, timeZone, todayYmd]);
 
   const unreadCount = notifications.filter((n) => !n.isRead).length;
   const selectedReminder = selectedReminderId ? reminders.find((r) => r.id === selectedReminderId) ?? null : null;
@@ -982,391 +1239,545 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const activeDisplayName = activeAccountObj?.display_name || user.displayName || activeAccountEmail;
   const activeInitial = emailInitial(activeDisplayName, activeAccountEmail || user.email);
   const activeAvatarColor = colorIntToHex(activeAccountObj?.color);
-  const isViewingPrimary = activeAccountEmail.toLowerCase() === user.email.toLowerCase();
 
-  // Concise single-sentence summary replacing the 4 large count cards.
   const summaryParts: string[] = [];
   if (overdueList.length > 0) summaryParts.push(`${overdueList.length} overdue`);
   summaryParts.push(`${dueTodayList.length} due today`);
-  const summaryLine = `${summaryParts.join(", ")}. ${fmtLastSynced(lastSyncedAt, now)}`;
+  if (nonSecurityActive.filter((r) => r.deadlineMillis < weekEnd).length > dueTodayList.length + overdueList.length) {
+    summaryParts.push(`${nonSecurityActive.filter((r) => r.deadlineMillis < weekEnd).length} this week`);
+  }
+  const todaySubtitle = `${summaryParts.join(" · ")} · ${fmtLastSynced(lastSyncedAt, now)}`;
 
   if (accountsLoaded && accounts.length === 0 && !skipGmailPrompt) {
     return <ConsentGate user={user} onSkip={() => setSkipGmailPrompt(true)} onSignOut={() => void signOut()} />;
   }
 
-  const pageHeading: Record<TabKey, string> = {
-    today: isMobile ? "Today" : fmtTodayHeader(now, timeZone),
-    upcoming: "Upcoming",
-    review: reviewItems.length > 0 ? `Needs review (${reviewItems.length})` : "Needs review",
-    bills: "Bills & bookings",
-    done: "Completed",
-    notifications: "Alerts",
-    mail: "All mail"
-  };
-
   function handleOpenMail(r: ReminderDTO) {
     void openMailViewer(r.sourceType, r.sourceId, r.externalId, r.subject || r.title, r.id);
   }
 
+  const mailAccountForViewer = mailDetail
+    ? accounts.find((a) => {
+        const matchReminder = mailDetail.reminderId ? reminders.find((r) => r.id === mailDetail.reminderId) : null;
+        return matchReminder
+          ? a.email.toLowerCase() === matchReminder.sourceId.toLowerCase()
+          : a.email.toLowerCase() === activeAccountEmail.toLowerCase();
+      })
+    : undefined;
+
+  const topReview = reviewItems[0] ?? null;
   const activeToast = toasts[0] ?? null;
   const extraToastCount = Math.max(0, toasts.length - 1);
 
+  async function handleInstallApp() {
+    if (installPrompt) {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      setInstallPrompt(null);
+      setUpdateStatusText(
+        choice.outcome === "accepted"
+          ? "Installing MailMind to your Home Screen…"
+          : "Install cancelled. Tap Install app anytime."
+      );
+      return;
+    }
+    setUpdateStatusText(
+      "To install on your phone: Android Chrome → browser menu (⋮) → Install app / Add to Home screen. iPhone Safari → Share → Add to Home Screen."
+    );
+  }
+
+  async function handleManualUpdateCheck() {
+    setCheckingUpdate(true);
+    setUpdateStatusText("");
+    try {
+      if (swRegRef.current) {
+        await swRegRef.current.update().catch(() => undefined);
+      }
+      const res = await fetch("/api/version", { cache: "no-store" });
+      if (!res.ok) {
+        setUpdateStatusText("Could not check for updates right now.");
+        return;
+      }
+      const data = (await res.json()) as {
+        version?: string;
+        buildId?: string;
+        android?: { downloadUrl?: string; latestVersionName?: string };
+      };
+      const incoming = (data.buildId || "").trim();
+      if (incoming) setAppVersionLabel(`v${data.version || "1.0.0"} · ${incoming.slice(0, 7)}`);
+      if (data.android?.downloadUrl?.startsWith("https://")) {
+        setAndroidDownloadUrl(data.android.downloadUrl);
+        setAndroidVersionName(data.android.latestVersionName || "");
+      }
+      if (waitingWorker || (initialBuildIdRef.current && incoming && incoming !== initialBuildIdRef.current)) {
+        setUpdateAvailable({ buildId: incoming || "sw-update", version: data.version || "new" });
+        setUpdateStatusText("New version available! Tap Update now to install.");
+      } else {
+        setUpdateStatusText(`You are on the latest version (${incoming ? incoming.slice(0, 7) : data.version || "1.0.0"}).`);
+      }
+    } catch {
+      setUpdateStatusText("Could not check for updates right now.");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  function applyWebUpdate() {
+    if (waitingWorker) {
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (reloaded) return;
+        reloaded = true;
+        window.location.reload();
+      });
+      waitingWorker.postMessage({ type: "SKIP_WAITING" });
+      setTimeout(() => {
+        if (!reloaded) window.location.reload();
+      }, 1500);
+      return;
+    }
+    window.location.reload();
+  }
+
   return (
-    <div className="app">
-      {/* Crisp desktop left sidebar matching mockup */}
-      <aside className="sidebar">
-        <div className="brand">MailMind</div>
+    <div className="v2-app">
+      {/* Desktop Top Bar (matching New desktop layout.png) */}
+      <header className="v2-topbar">
+        <div className="v2-topbar-left">
+          <button type="button" className="v2-brand" onClick={() => setTab("today")}>
+            MailMind
+          </button>
+          <nav className="v2-nav" aria-label="Primary navigation">
+            <button type="button" className={`v2-nav-pill ${tab === "today" ? "active" : ""}`} onClick={() => setTab("today")}>
+              Today
+            </button>
+            <button type="button" className={`v2-nav-pill ${tab === "inbox" ? "active" : ""}`} onClick={() => setTab("inbox")}>
+              Inbox
+              {(reviewItems.length > 0 || unreadCount > 0) && (
+                <span className="v2-nav-dot">{reviewItems.length + unreadCount}</span>
+              )}
+            </button>
+            <button type="button" className={`v2-nav-pill ${tab === "calendar" ? "active" : ""}`} onClick={() => setTab("calendar")}>
+              Calendar
+            </button>
+            <button type="button" className={`v2-nav-pill ${tab === "insights" ? "active" : ""}`} onClick={() => setTab("insights")}>
+              Insights
+            </button>
+            <button type="button" className={`v2-nav-pill ${tab === "connections" ? "active" : ""}`} onClick={() => setTab("connections")}>
+              Connections
+            </button>
+          </nav>
+        </div>
 
-        <nav className="nav-list" aria-label="Main navigation">
-          <button type="button" className={`nav-btn ${tab === "today" ? "active" : ""}`} onClick={() => setTab("today")}>
-            Today
+        <div className="v2-topbar-right">
+          <button type="button" className="v2-add-pill" onClick={() => setAddOpen(true)}>
+            Add reminder
           </button>
-          <button type="button" className={`nav-btn ${tab === "upcoming" ? "active" : ""}`} onClick={() => setTab("upcoming")}>
-            Upcoming
-          </button>
-          <button type="button" className={`nav-btn ${tab === "review" ? "active" : ""}`} onClick={() => setTab("review")}>
-            Needs review {reviewItems.length > 0 && <span className="nav-count">({reviewItems.length})</span>}
-          </button>
-          <button type="button" className={`nav-btn ${tab === "bills" ? "active" : ""}`} onClick={() => setTab("bills")}>
-            Bills {billsList.length > 0 && <span className="nav-badge">{billsList.length}</span>}
-          </button>
-          <button type="button" className={`nav-btn ${tab === "done" ? "active" : ""}`} onClick={() => setTab("done")}>
-            Completed
-          </button>
-          <button type="button" className={`nav-btn ${tab === "mail" ? "active" : ""}`} onClick={() => setTab("mail")}>
-            All mail
-          </button>
-        </nav>
-
-        <button type="button" className="add-cta" onClick={() => setAddOpen(true)}>
-          Add reminder
-        </button>
-
-        <div className="spacer" />
-
-        <div className="sidebar-utils">
-          <button type="button" className={`nav-btn subtle ${tab === "notifications" ? "active" : ""}`} onClick={() => setTab("notifications")}>
-            Alerts {unreadCount > 0 && <span className="nav-badge red">{unreadCount}</span>}
-          </button>
-          <button type="button" className="nav-btn subtle" onClick={() => setDrawerOpen(true)}>
-            Work Done chart
-          </button>
-          <button type="button" className="nav-btn subtle" disabled={syncing} onClick={() => void syncGmail()}>
-            {syncing ? "Syncing…" : "Sync Gmail"}
-          </button>
-          <button type="button" className="nav-btn subtle" onClick={() => void cleanupNoise()}>
-            Clean up noise
+          <button
+            type="button"
+            className="v2-avatar"
+            style={{ background: activeAvatarColor, color: "#FFFFFF" }}
+            aria-label={`Connections and account for ${activeDisplayName}`}
+            onClick={() => setTab("connections")}
+          >
+            {activeInitial}
           </button>
         </div>
-      </aside>
+      </header>
 
-      <div className="main">
-        <div className={`workspace ${tab === "today" ? "with-rail" : ""}`}>
-          <main className="content-col">
-            {/* Header row */}
-            <header className="page-header">
-              <div>
-                <h1 className="page-h1">{pageHeading[tab]}</h1>
-                {tab === "today" && <p className="summary-line">{summaryLine}</p>}
-                {tab === "upcoming" && (
-                  <p className="summary-line">
-                    {thisWeekList.length} this week, {laterList.length} later · {timeZone}
-                  </p>
-                )}
-                {tab === "review" && (
-                  <p className="summary-line">
-                    Low-confidence emails stay here and never trigger alerts until you confirm them.
-                  </p>
-                )}
-              </div>
+      <main className="v2-container">
+        {/* Mobile header shortcuts (44px+ touch targets) */}
+        <div className="v2-mobile-shortcuts" aria-label="Quick actions">
+          <button
+            type="button"
+            className="btn v2-mobile-pill"
+            onClick={() => {
+              setTab("inbox");
+              setInboxSub("review");
+            }}
+          >
+            Review{reviewItems.length > 0 ? ` (${reviewItems.length})` : ""}
+          </button>
+          <button type="button" className="btn v2-mobile-pill" onClick={() => setTab("connections")}>
+            Connections
+          </button>
+          <button type="button" className="btn v2-mobile-pill primary" onClick={() => setAddOpen(true)}>
+            + Add
+          </button>
+        </div>
 
-              <div className="avatar-wrap" ref={avatarWrapRef}>
+        {/* Status, Undo, Mute, Error & Reconnect banners */}
+        {updateAvailable && (
+          <div className="sync-banner info" role="status">
+            <span>
+              <strong>New version available!</strong> Update MailMind to get the latest features and fixes.
+            </span>
+            <div className="sync-banner-actions">
+              <button type="button" className="btn btn-sm btn-primary" onClick={applyWebUpdate}>
+                Update now
+              </button>
+              <button
+                type="button"
+                className="icon-close"
+                aria-label="Dismiss update"
+                onClick={() => setUpdateAvailable(null)}
+              >
+                &times;
+              </button>
+            </div>
+          </div>
+        )}
+
+        {loadError && (
+          <div className="sync-banner error" role="alert">
+            <span>{loadError}</span>
+            <button type="button" className="btn btn-sm" onClick={() => void loadAll()}>Retry</button>
+          </div>
+        )}
+
+        {undoDismiss && (
+          <div className="sync-banner info" role="status">
+            <span>Marked <strong>{undoDismiss.title}</strong> as not important.</span>
+            <div className="sync-banner-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void patchReminder(undoDismiss.id, "reopen")}
+              >
+                Undo
+              </button>
+              <button type="button" className="icon-close" aria-label="Dismiss" onClick={() => setUndoDismiss(null)}>
+                &times;
+              </button>
+            </div>
+          </div>
+        )}
+
+        {muteSuggestion && (
+          <div className="sync-banner" role="status">
+            <span>
+              You dismissed <strong>{muteSuggestion.senderDisplay}</strong> {muteSuggestion.count} times. Mute future mail from this sender?
+            </span>
+            <div className="sync-banner-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => void saveSenderRule(muteSuggestion.senderKey, "MUTE")}
+              >
+                Mute sender
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => setMuteSuggestion(null)}>Keep</button>
+            </div>
+          </div>
+        )}
+
+        {syncError && (
+          <div className="sync-banner error" role="alert">
+            <span>{syncError}</span>
+            <div className="sync-banner-actions">
+              {syncErrorCode === "gmail_api_disabled" && (
+                <a className="btn btn-sm" href={GMAIL_API_LIBRARY_URL} target="_blank" rel="noopener noreferrer">
+                  Enable Gmail API
+                </a>
+              )}
+              {needsReconnect ? (
+                <a className="btn btn-sm btn-primary" href={`/api/auth/google?mode=gmail&hint=${encodeURIComponent(activeAccountEmail)}`}>
+                  Reconnect
+                </a>
+              ) : (
+                <button type="button" className="btn btn-sm" onClick={() => void syncGmail(syncResume ?? undefined)}>
+                  Retry
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {(syncing || statusMsg) && !syncError && (
+          <div className="sync-banner" role="status">
+            <span>{statusMsg || (syncProgress ? `Checked ${syncProgress.scanned} emails…` : "Working…")}</span>
+            <div className="sync-banner-actions">
+              {syncing ? (
+                <button type="button" className="btn btn-sm" onClick={() => { stopSyncRef.current = true; }}>
+                  Pause
+                </button>
+              ) : syncResume ? (
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void syncGmail(syncResume)}>
+                  Resume
+                </button>
+              ) : (
+                <button type="button" className="icon-close" aria-label="Close message" onClick={() => setStatusMsg("")}>
+                  &times;
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeToast && (
+          <div className="sync-banner info" role="status">
+            <span>
+              <strong>{activeToast.title}</strong> — {activeToast.message}
+              {extraToastCount > 0 ? ` (+${extraToastCount} more)` : ""}
+            </span>
+            <div className="sync-banner-actions">
+              {activeToast.reminderId && (
                 <button
                   type="button"
-                  className="avatar-btn"
-                  style={{ background: activeAvatarColor, borderColor: activeAvatarColor, color: "#FFFFFF" }}
-                  aria-label={`Account menu for ${activeDisplayName}`}
-                  aria-expanded={userMenuOpen}
-                  onClick={() => setUserMenuOpen((o) => !o)}
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    setPendingFocusId(activeToast.reminderId);
+                    setToasts((prev) => prev.filter((t) => t.id !== activeToast.id));
+                  }}
                 >
-                  {activeInitial}
+                  Open
                 </button>
-                {userMenuOpen && (
-                  <div className="user-menu" role="menu">
-                    <div className="user-menu-head">
-                      <strong>{activeDisplayName}</strong>
-                      <span>{activeAccountEmail}{isViewingPrimary ? " · Primary" : ""}</span>
-                    </div>
-                    <div className="acct-list">
-                      <div className="acct-section-label">Google Accounts</div>
-                      {accounts.map((acct) => {
-                        const isCurrent = acct.email.toLowerCase() === activeAccountEmail.toLowerCase();
-                        return (
-                          <div
-                            key={acct.id}
-                            className={`acct-row ${isCurrent ? "active" : ""}`}
-                            role="menuitem"
-                            onClick={() => void switchAccount(acct)}
-                          >
-                            <span className="acct-dot" style={{ background: colorIntToHex(acct.color) }}>
-                              {emailInitial(acct.display_name, acct.email)}
-                            </span>
-                            <div className="acct-info">
-                              <strong>{acct.display_name || acct.email}</strong>
-                              <span>{acct.email}</span>
-                            </div>
-                            {acct.needs_reconnect ? (
-                              <a
-                                className="acct-pill warn"
-                                href={`/api/auth/google?mode=link&hint=${encodeURIComponent(acct.email)}`}
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                Reconnect
-                              </a>
-                            ) : acct.is_primary ? (
-                              <span className="acct-pill">Primary</span>
-                            ) : (
-                              <button
-                                type="button"
-                                className="icon-close"
-                                aria-label={`Remove ${acct.email}`}
-                                onClick={(e) => { e.stopPropagation(); void unlinkAccount(acct); }}
-                              >
-                                &times;
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
+              )}
+              <button type="button" className="icon-close" aria-label="Dismiss alert" onClick={() => setToasts((prev) => prev.slice(1))}>
+                &times;
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ===== TAB: TODAY (2-column desktop, 1-column mobile) ===== */}
+        {tab === "today" && (
+          <section className="v2-today-grid" aria-label="Today overview">
+            <div className="v2-today-left">
+              <div className="v2-greeting">
+                <h1>{getGreeting(now, timeZone, activeDisplayName)}</h1>
+                <p>{todaySubtitle}</p>
+              </div>
+
+              {crowdedDay && (
+                <div className="sync-banner" style={{ marginTop: 14, marginBottom: 0 }}>
+                  <span>
+                    Workload heads up: <strong>{crowdedDay[1]} deadlines</strong> fall on {crowdedDay[0]}. Plan ahead.
+                  </span>
+                  <button type="button" className="rail-link" onClick={() => setTab("calendar")}>
+                    Open calendar
+                  </button>
+                </div>
+              )}
+
+              <h2 className="v2-section-title">Do these first</h2>
+
+              {!remindersLoaded ? (
+                <div className="v2-card v2-empty-card">
+                  <h3>Loading your deadlines…</h3>
+                  <p className="v2-empty-sm">Showing your saved tasks first.</p>
+                </div>
+              ) : topThree.length === 0 ? (
+                <div className="v2-card v2-empty-card">
+                  <h3>All clear for today</h3>
+                  <p className="v2-empty-sm">Sync Gmail to find deadlines or add a reminder manually.</p>
+                  <div className="empty-actions">
+                    <button type="button" className="btn btn-primary" disabled={syncing} onClick={() => void syncGmail()}>
+                      {syncing ? "Syncing…" : "Sync Gmail"}
+                    </button>
+                    <button type="button" className="btn" onClick={() => setAddOpen(true)}>Add reminder</button>
+                  </div>
+                </div>
+              ) : (
+                <div className="v2-first-list">
+                  {topThree.map((item, idx) => {
+                    const r = item.reminder;
+                    const amount = extractAmount(`${r.title} ${r.sourceSentence}`);
+                    const dueLabel = fmtDateOrDateTime(r.deadlineMillis, r.hasTime, timeZone);
+                    const metaText = amount ? `Due ${dueLabel} · ${amount}` : `Due ${dueLabel} · ${item.reason}`;
+                    return (
+                      <article
+                        key={r.id}
+                        id={`reminder-${r.id}`}
+                        className="v2-first-card"
+                        role="button"
+                        tabIndex={0}
+                        style={highlightedId === r.id ? { borderColor: "var(--primary)", borderWidth: 2 } : undefined}
+                        onClick={() => setSelectedReminderId(r.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedReminderId(r.id);
+                          }
+                        }}
+                      >
+                        <span className="v2-rank-num" aria-label={`Priority ${idx + 1}`}>{idx + 1}</span>
+                        <div className="v2-first-body">
+                          <div className="v2-first-title">{r.title}</div>
+                          <div className="v2-first-meta">{metaText}</div>
+                          <div className="v2-first-source">{getSourcePhrase(r, user.email)}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="v2-done-pill"
+                          aria-label={`Mark ${r.title} done`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void patchReminder(r.id, "done");
+                          }}
+                        >
+                          Done
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
+              <section className="v2-card v2-coming-card" aria-label="Coming up">
+                <div className="v2-card-head" style={{ marginBottom: 4 }}>
+                  <h2 className="v2-coming-head" style={{ margin: 0 }}>Coming up</h2>
+                  <button
+                    type="button"
+                    className="rail-link"
+                    onClick={() => {
+                      setTab("inbox");
+                      setInboxSub("tasks");
+                    }}
+                  >
+                    See all
+                  </button>
+                </div>
+                {comingUp.length === 0 ? (
+                  <p className="v2-empty-sm" style={{ paddingTop: 8 }}>No additional upcoming deadlines right now.</p>
+                ) : (
+                  <div className="v2-coming-list">
+                    {comingUp.map((r) => (
+                      <div
+                        key={r.id}
+                        id={`reminder-${r.id}`}
+                        className="v2-coming-row"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setSelectedReminderId(r.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedReminderId(r.id);
+                          }
+                        }}
+                      >
+                        <span className="v2-coming-date">{fmtWeekdayDate(r.deadlineMillis, timeZone)}</span>
+                        <span className="v2-coming-title">{r.title}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+
+            <aside className="v2-today-right" aria-label="Overview widgets">
+              <TodayRightCharts
+                typeData={typeData}
+                weekBars={weekBars}
+                completedThisWeek={completedThisWeek}
+                onOpenInsights={() => setTab("insights")}
+                onSelectCategory={(catKey) => {
+                  setTab("inbox");
+                  setInboxSub("tasks");
+                  setStudentTag(catKey === "billing" ? "BILLS" : "ALL");
+                }}
+              />
+
+              <section className="v2-card" aria-label="Needs review">
+                <div className="v2-card-head">
+                  <h3>Needs review ({reviewItems.length})</h3>
+                  {reviewItems.length > 1 && (
+                    <button
+                      type="button"
+                      className="rail-link"
+                      onClick={() => {
+                        setTab("inbox");
+                        setInboxSub("review");
+                      }}
+                    >
+                      View all
+                    </button>
+                  )}
+                </div>
+                {!topReview ? (
+                  <p className="v2-empty-sm">All caught up. Uncertain emails land here with no alerts.</p>
+                ) : (
+                  <>
+                    <p className="v2-review-text">
+                      <strong>{topReview.title}</strong> — {topReview.reviewReason || "Low confidence date detected."}
+                    </p>
+                    <div className="v2-review-btns">
                       <button
                         type="button"
-                        className="acct-add-link"
-                        style={{ border: "none", background: "transparent", width: "100%", textAlign: "left", cursor: "pointer" }}
-                        onClick={() => { setUserMenuOpen(false); setAddAccountConsentOpen(true); }}
+                        className="v2-outline-pill"
+                        onClick={() => void patchReminder(topReview.id, "not_deadline")}
                       >
-                        {accounts.length === 0 ? "+ Connect Gmail" : "+ Add another Google account"}
+                        Not a task
+                      </button>
+                      <button
+                        type="button"
+                        className="v2-outline-pill"
+                        onClick={() => void patchReminder(topReview.id, "confirm_task")}
+                      >
+                        Add task
                       </button>
                     </div>
-                    <div className="menu-sep" />
-                    <button type="button" className="menu-item" disabled={syncing} onClick={() => { setUserMenuOpen(false); void syncGmail(); }}>
-                      <span>Sync this account</span>
-                    </button>
-                    <button type="button" className="menu-item" disabled={syncing} onClick={() => { setUserMenuOpen(false); void syncGmail(undefined, undefined, true); }}>
-                      <span>Repair times &amp; re-scan</span>
-                    </button>
-                    <button type="button" className="menu-item" onClick={() => { setUserMenuOpen(false); void cleanupNoise(); }}>
-                      <span>Clean up noise</span>
-                    </button>
-                    <button type="button" className="menu-item" onClick={() => { setUserMenuOpen(false); setSenderRulesOpen(true); void loadSenderRules(); }}>
-                      <span>Sender rules</span><span>{senderRules.length}</span>
-                    </button>
-                    <button type="button" className="menu-item" onClick={() => { setUserMenuOpen(false); setDrawerOpen(true); }}>
-                      <span>Work Done chart</span>
-                    </button>
-                    <button type="button" className="menu-item" onClick={() => { setUserMenuOpen(false); setDark((d) => !d); }}>
-                      <span>{dark ? "Light mode" : "Dark mode"}</span>
-                    </button>
-                    <button type="button" className="menu-item" onClick={() => { setNotifSettingsOpen(true); setUserMenuOpen(false); }}>
-                      <span>Notification settings</span>
-                    </button>
-                    <div className="menu-sep" />
-                    <button type="button" className="menu-item danger" onClick={() => void signOut()}>Sign out</button>
-                    <button type="button" className="menu-item danger" onClick={() => { setUserMenuOpen(false); void deleteAccount(); }}>
-                      Delete account &amp; data
-                    </button>
-                  </div>
+                  </>
                 )}
-              </div>
-            </header>
-
-            {undoDismiss && (
-              <div className="sync-banner" role="status">
-                <span>Marked <strong>{undoDismiss.title}</strong> as not important.</span>
-                <div className="sync-banner-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => void patchReminder(undoDismiss.id, "reopen")}
-                  >
-                    Undo
-                  </button>
-                  <button type="button" className="icon-close" aria-label="Dismiss" onClick={() => setUndoDismiss(null)}>
-                    &times;
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Mute suggestion banner after 2 "Not important" taps on same sender */}
-            {muteSuggestion && (
-              <div className="sync-banner info" role="status">
-                <span>
-                  You dismissed <strong>{muteSuggestion.senderDisplay}</strong> {muteSuggestion.count} times. Mute future mail from this sender?
-                </span>
-                <div className="sync-banner-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => void saveSenderRule(muteSuggestion.senderKey, "MUTE")}
-                  >
-                    Mute sender
-                  </button>
-                  <button type="button" className="btn btn-sm" onClick={() => setMuteSuggestion(null)}>
-                    Keep
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Security alerts strip (real warnings only; OTPs always skipped) */}
-            {securityAlerts.length > 0 && (tab === "today" || tab === "notifications") && (
-              <section className="security-strip" aria-label="Security Alerts">
-                <div className="security-strip-head">
-                  <span>Security alert ({securityAlerts.length})</span>
-                  <span>Review &amp; ignore if recognized</span>
-                </div>
-                {securityAlerts.slice(0, 2).map((s) => (
-                  <div key={s.id} className="security-row">
-                    <div style={{ flex: 1, minWidth: 160 }}>
-                      <div className="security-row-title">{s.title}</div>
-                      <div className="security-row-meta">
-                        {s.sender} · {fmtDateOrDateTime(s.deadlineMillis, s.hasTime, timeZone)}
-                      </div>
-                    </div>
-                    <div className="sync-banner-actions">
-                      <button type="button" className="btn btn-sm" onClick={() => handleOpenMail(s)}>
-                        Open mail
-                      </button>
-                      <button type="button" className="btn btn-danger-ghost btn-sm" onClick={() => void removeReminder(s.id)}>
-                        I recognize this
-                      </button>
-                    </div>
-                  </div>
-                ))}
               </section>
-            )}
+            </aside>
+          </section>
+        )}
 
-            {/* Sync error / progress banners */}
-            {syncError && (
-              <div className="sync-banner error" role="alert">
-                <span>{syncError}</span>
-                <div className="sync-banner-actions">
-                  {(syncErrorCode === "gmail_api_disabled" || syncErrorCode === "gmail_api_forbidden") && (
-                    <a className="btn btn-primary btn-sm" href={GMAIL_API_LIBRARY_URL} target="_blank" rel="noopener noreferrer">
-                      Enable Gmail API
-                    </a>
-                  )}
-                  {(needsReconnect || syncErrorCode === "gmail_api_forbidden" || syncErrorCode === "gmail_scope_missing") && (
-                    <a className="btn btn-primary btn-sm" href={`/api/auth/google?mode=gmail&hint=${encodeURIComponent(activeAccountEmail)}`}>
-                      Reconnect
-                    </a>
-                  )}
-                  {syncResume ? (
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => void syncGmail(syncResume)} disabled={syncing}>
-                      Continue sync
-                    </button>
-                  ) : (
-                    <button type="button" className="btn btn-sm" onClick={() => void syncGmail()} disabled={syncing}>
-                      Retry
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+        {/* ===== TAB: INBOX ===== */}
+        {tab === "inbox" && (
+          <section className="v2-inbox" aria-label="Inbox">
+            <div className="v2-greeting" style={{ marginBottom: 4 }}>
+              <h1>Inbox</h1>
+              <p>Tasks, uncertain items waiting for review, bills, alerts, completed work, and live Gmail search.</p>
+            </div>
 
-            {!syncError && (syncing || statusMsg) && (
-              <div className="sync-banner">
-                <div className="sync-banner-body">
-                  <span>{statusMsg}</span>
-                  {syncing && syncProgress && (
-                    <div className="sync-progress-track">
-                      <div
-                        className="sync-progress-fill"
-                        style={{
-                          width: syncProgress.estimated > 0
-                            ? `${Math.min(98, Math.max(4, Math.round((syncProgress.scanned / syncProgress.estimated) * 100)))}%`
-                            : "22%"
-                        }}
-                      />
-                    </div>
-                  )}
-                </div>
-                <div className="sync-banner-actions">
-                  {syncing && <button type="button" className="btn btn-sm" onClick={() => { stopSyncRef.current = true; }}>Stop</button>}
-                  {!syncing && syncResume && (
-                    <button type="button" className="btn btn-primary btn-sm" onClick={() => void syncGmail(syncResume)}>Resume</button>
-                  )}
-                  {!syncing && !syncResume && (
-                    <button type="button" className="icon-close" aria-label="Dismiss status" onClick={() => setStatusMsg("")}>&times;</button>
-                  )}
-                </div>
-              </div>
-            )}
+            <div className="v2-subtabs" role="tablist" aria-label="Inbox sections">
+              {([
+                ["tasks", `Tasks (${filteredActive.length})`],
+                ["review", `Needs review (${reviewItems.length})`],
+                ["bills", `Bills (${billsList.length})`],
+                ["alerts", `Alerts${unreadCount > 0 ? ` (${unreadCount})` : ""}`],
+                ["done", `Done (${doneList.length})`],
+                ["mail", "All mail"]
+              ] as Array<[InboxSubTab, string]>).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="tab"
+                  aria-selected={inboxSub === k}
+                  className={`filter-chip ${inboxSub === k ? "active" : ""}`}
+                  onClick={() => setInboxSub(k)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
 
-            {/* Student mode quick filters on Today & Upcoming */}
-            {(tab === "today" || tab === "upcoming") && nonSecurityActive.length > 0 && (
-              <div className="filter-chips" role="tablist" aria-label="Filter deadlines">
-                {STUDENT_TAGS.map((chip) => (
-                  <button
-                    key={chip.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={studentTag === chip.key}
-                    className={`filter-chip ${studentTag === chip.key ? "active" : ""}`}
-                    onClick={() => setStudentTag(chip.key)}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* Workload warning banner */}
-            {(tab === "today" || tab === "upcoming") && crowdedDay && (
-              <div className="workload-note">
-                Heads up: <strong>{crowdedDay[1]} deadlines</strong> fall on {fmtShortDate(new Date(`${crowdedDay[0]}T12:00:00Z`).getTime(), "UTC")}. Plan ahead.
-              </div>
-            )}
-
-            {/* ===== TAB: TODAY ===== */}
-            {tab === "today" && (
+            {inboxSub === "tasks" && (
               <>
-                {heroReminder ? (
-                  <NextDeadlineHero
-                    reminder={heroReminder}
-                    now={now}
-                    timeZone={timeZone}
-                    isMobile={isMobile}
-                    onMarkDone={(id) => void patchReminder(id, "done")}
-                    onSnooze={(id) => void patchReminder(id, "snooze_1h")}
-                    onNotImportant={(id) => void patchReminder(id, "not_important")}
-                    onOpenMail={handleOpenMail}
-                    onSelect={(r) => setSelectedReminderId(r.id)}
-                  />
-                ) : (
-                  <div className="empty-calm">
-                    <h3>{syncing ? "Scanning your Gmail…" : "No upcoming deadlines"}</h3>
-                    <p>
-                      {syncing
-                        ? "Finding assignments, exams, placements, and bills with clear dates."
-                        : "Sync Gmail to find deadlines, or add one manually."}
-                    </p>
-                    <div className="empty-actions">
-                      <button type="button" className="btn btn-primary" disabled={syncing} onClick={() => void syncGmail()}>
-                        {syncing ? "Syncing…" : "Sync Gmail"}
-                      </button>
-                      <button type="button" className="btn" onClick={() => setAddOpen(true)}>
-                        Add reminder
-                      </button>
+                <div className="filter-chips" aria-label="Category filter">
+                  {STUDENT_TAGS.map((tg) => (
+                    <button
+                      key={tg.key}
+                      type="button"
+                      className={`filter-chip ${studentTag === tg.key ? "active" : ""}`}
+                      onClick={() => setStudentTag(tg.key)}
+                    >
+                      {tg.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="v2-card">
+                  {filteredActive.length === 0 ? (
+                    <div className="v2-empty-card">
+                      <h3>No tasks matching this filter</h3>
+                      <p className="v2-empty-sm">Try &ldquo;All&rdquo; or sync Gmail to find new deadlines.</p>
                     </div>
-                  </div>
-                )}
-
-                {todayOverdueRows.length > 0 && (
-                  <section className="section-block">
-                    <h3 className="section-heading">Overdue</h3>
-                    <div className="rows-list">
-                      {todayOverdueRows.map((r) => (
+                  ) : (
+                    <>
+                      {filteredActive.slice(0, visibleCount).map((r) => (
                         <ReminderRow
                           key={r.id}
                           reminder={r}
@@ -1374,172 +1785,68 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           timeZone={timeZone}
                           primaryEmail={user.email}
                           highlighted={highlightedId === r.id}
-                          onSelect={(item) => setSelectedReminderId(item.id)}
+                          onSelect={(sel) => setSelectedReminderId(sel.id)}
                           onDone={(id) => void patchReminder(id, "done")}
                           onNotImportant={(id) => void patchReminder(id, "not_important")}
                         />
                       ))}
-                    </div>
-                  </section>
-                )}
-
-                {todayDueRows.length > 0 && (
-                  <section className="section-block">
-                    <h3 className="section-heading">Due today</h3>
-                    <div className="rows-list">
-                      {todayDueRows.map((r) => (
-                        <ReminderRow
-                          key={r.id}
-                          reminder={r}
-                          now={now}
-                          timeZone={timeZone}
-                          primaryEmail={user.email}
-                          highlighted={highlightedId === r.id}
-                          onSelect={(item) => setSelectedReminderId(item.id)}
-                          onDone={(id) => void patchReminder(id, "done")}
-                          onNotImportant={(id) => void patchReminder(id, "not_important")}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                {todayWeekRows.length > 0 && (
-                  <section className="section-block">
-                    <h3 className="section-heading">This week</h3>
-                    <div className="rows-list">
-                      {todayWeekRows.map((r) => (
-                        <ReminderRow
-                          key={r.id}
-                          reminder={r}
-                          now={now}
-                          timeZone={timeZone}
-                          primaryEmail={user.email}
-                          highlighted={highlightedId === r.id}
-                          onSelect={(item) => setSelectedReminderId(item.id)}
-                          onDone={(id) => void patchReminder(id, "done")}
-                          onNotImportant={(id) => void patchReminder(id, "not_important")}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                )}
+                      {filteredActive.length > visibleCount && (
+                        <div className="load-more-row">
+                          <button type="button" className="btn" onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}>
+                            Show more ({filteredActive.length - visibleCount} remaining)
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
               </>
             )}
 
-            {/* ===== TAB: UPCOMING ===== */}
-            {tab === "upcoming" && (
-              filteredActive.length === 0 ? (
-                <div className="empty-calm">
-                  <h3>No upcoming deadlines</h3>
-                  <p>Sync Gmail to find deadlines, or switch the filter back to All.</p>
-                  <div className="empty-actions">
-                    {studentTag !== "ALL" && (
-                      <button type="button" className="btn btn-primary" onClick={() => setStudentTag("ALL")}>
-                        Show all
-                      </button>
-                    )}
-                    <button type="button" className="btn" disabled={syncing} onClick={() => void syncGmail()}>
-                      Sync Gmail
-                    </button>
+            {inboxSub === "review" && (
+              <div className="review-list">
+                {reviewItems.length === 0 ? (
+                  <div className="v2-card v2-empty-card">
+                    <h3>Nothing waiting for review</h3>
+                    <p className="v2-empty-sm">Low-confidence or ambiguous emails appear here without sending alerts.</p>
                   </div>
-                </div>
-              ) : (
-                <>
-                  {thisWeekList.length > 0 && (
-                    <section className="section-block">
-                      <h3 className="section-heading">This week</h3>
-                      <div className="rows-list">
-                        {thisWeekList.map((r) => (
-                          <ReminderRow
-                            key={r.id}
-                            reminder={r}
-                            now={now}
-                            timeZone={timeZone}
-                            primaryEmail={user.email}
-                            highlighted={highlightedId === r.id}
-                            onSelect={(item) => setSelectedReminderId(item.id)}
-                            onDone={(id) => void patchReminder(id, "done")}
-                          />
-                        ))}
-                      </div>
-                    </section>
-                  )}
-                  {laterList.length > 0 && (
-                    <section className="section-block">
-                      <h3 className="section-heading">Later</h3>
-                      <div className="rows-list">
-                        {laterList.map((r) => (
-                          <ReminderRow
-                            key={r.id}
-                            reminder={r}
-                            now={now}
-                            timeZone={timeZone}
-                            primaryEmail={user.email}
-                            highlighted={highlightedId === r.id}
-                            onSelect={(item) => setSelectedReminderId(item.id)}
-                            onDone={(id) => void patchReminder(id, "done")}
-                          />
-                        ))}
-                      </div>
-                    </section>
-                  )}
-                </>
-              )
-            )}
-
-            {/* ===== TAB: NEEDS REVIEW ===== */}
-            {tab === "review" && (
-              reviewItems.length === 0 ? (
-                <div className="empty-calm">
-                  <h3>Nothing needs review</h3>
-                  <p>Promotions, newsletters, and ambiguous dates are kept out of your Today view automatically.</p>
-                </div>
-              ) : (
-                <div className="review-list">
-                  {reviewItems.map((item) => (
-                    <div key={item.id} className="review-card">
+                ) : (
+                  reviewItems.slice(0, visibleCount).map((r) => (
+                    <article key={r.id} id={`reminder-${r.id}`} className="v2-card review-card">
                       <div className="review-card-top">
                         <div>
-                          <div className="review-card-title">{item.title}</div>
+                          <div className="review-card-title">{r.title}</div>
                           <div className="review-card-meta">
-                            {item.sender || item.sourceId} · {fmtDateOrDateTime(item.deadlineMillis, item.hasTime, timeZone)} · {item.confidence}% confidence
+                            {fmtDateOrDateTime(r.deadlineMillis, r.hasTime, timeZone)} · {r.sender || r.sourceId} · {r.confidence}% confidence
                           </div>
                         </div>
-                        <button type="button" className="rail-link" onClick={() => setSelectedReminderId(item.id)}>
+                        <button type="button" className="rail-link" onClick={() => setSelectedReminderId(r.id)}>
                           Details
                         </button>
                       </div>
-                      <p className="review-reason">{item.reviewReason || "Uncertain deadline — please confirm."}</p>
-                      {item.sourceSentence && (
-                        <p className="review-quote">&ldquo;{cleanDisplayText(item.sourceSentence)}&rdquo;</p>
-                      )}
-                      {aiSuggestionMap[item.id] && (
-                        <div className="detail-callout">{aiSuggestionMap[item.id]}</div>
-                      )}
+                      {r.reviewReason && <div className="review-reason">{r.reviewReason}</div>}
+                      {r.sourceSentence && <div className="review-quote">&ldquo;{cleanDisplayText(r.sourceSentence)}&rdquo;</div>}
+                      {aiSuggestionMap[r.id] && <div className="notif-feedback">{aiSuggestionMap[r.id]}</div>}
                       <div className="review-card-actions">
-                        <button type="button" className="btn btn-primary btn-sm" onClick={() => void patchReminder(item.id, "confirm_task")}>
+                        <button type="button" className="btn btn-primary btn-sm" onClick={() => void patchReminder(r.id, "confirm_task")}>
                           This is a task
                         </button>
-                        <button type="button" className="btn btn-sm" onClick={() => void patchReminder(item.id, "not_important")}>
+                        <button type="button" className="btn btn-sm" onClick={() => void patchReminder(r.id, "not_deadline")}>
+                          Not a task
+                        </button>
+                        <button type="button" className="btn btn-sm" onClick={() => void patchReminder(r.id, "not_important")}>
                           Not important
                         </button>
-                        <button type="button" className="btn btn-sm" onClick={() => handleOpenMail(item)}>
-                          Open mail
-                        </button>
-                        {aiConfigured && (
+                        {aiConfigured && !aiSuggestionMap[r.id] && (
                           <button
                             type="button"
                             className="btn btn-sm"
                             onClick={() => {
                               if (!aiConsent) {
-                                const ok = window.confirm(
-                                  "Send only this item's short subject and OTP/phone-redacted snippet to the server AI model for a suggestion?"
-                                );
-                                if (!ok) return;
-                                void runOptionalAiTriage(item, true);
+                                if (!window.confirm("Send a redacted snippet (OTPs and phone numbers removed) to the AI model to classify this uncertain email?")) return;
+                                void runOptionalAiTriage(r, true);
                               } else {
-                                void runOptionalAiTriage(item, false);
+                                void runOptionalAiTriage(r, false);
                               }
                             }}
                           >
@@ -1547,22 +1854,21 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           </button>
                         )}
                       </div>
-                    </div>
-                  ))}
-                </div>
-              )
+                    </article>
+                  ))
+                )}
+              </div>
             )}
 
-            {/* ===== TAB: BILLS ===== */}
-            {tab === "bills" && (
-              billsList.length === 0 ? (
-                <div className="empty-calm">
-                  <h3>No bills or bookings</h3>
-                  <p>Confirmed e-bills, payments with amounts, deliveries, and travel bookings appear here.</p>
-                </div>
-              ) : (
-                <div className="rows-list">
-                  {billsList.map((r) => (
+            {inboxSub === "bills" && (
+              <div className="v2-card">
+                {billsList.length === 0 ? (
+                  <div className="v2-empty-card">
+                    <h3>No bills or bookings</h3>
+                    <p className="v2-empty-sm">Strict bill detection only keeps emails with bill keywords and an amount or due date.</p>
+                  </div>
+                ) : (
+                  billsList.slice(0, visibleCount).map((r) => (
                     <ReminderRow
                       key={r.id}
                       reminder={r}
@@ -1570,119 +1876,104 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                       timeZone={timeZone}
                       primaryEmail={user.email}
                       highlighted={highlightedId === r.id}
-                      onSelect={(item) => setSelectedReminderId(item.id)}
+                      onSelect={(sel) => setSelectedReminderId(sel.id)}
                       onDone={(id) => void patchReminder(id, "done")}
                       onNotImportant={(id) => void patchReminder(id, "not_important")}
                     />
-                  ))}
-                </div>
-              )
+                  ))
+                )}
+              </div>
             )}
 
-            {/* ===== TAB: COMPLETED ===== */}
-            {tab === "done" && (
-              doneList.length === 0 ? (
-                <div className="empty-calm">
-                  <h3>No completed tasks yet</h3>
-                  <p>Mark a deadline Done to track your progress in the Work Done chart.</p>
-                </div>
-              ) : (
-                <div className="rows-list">
-                  {doneList.map((r) => (
-                    <ReminderRow
-                      key={r.id}
-                      reminder={r}
-                      now={now}
-                      timeZone={timeZone}
-                      primaryEmail={user.email}
-                      highlighted={highlightedId === r.id}
-                      onSelect={(item) => setSelectedReminderId(item.id)}
-                      onDone={(id) => void patchReminder(id, "done")}
-                      onReopen={(id) => void patchReminder(id, "reopen")}
-                    />
-                  ))}
-                </div>
-              )
-            )}
-
-            {/* ===== TAB: ALERTS ===== */}
-            {tab === "notifications" && (
-              <>
-                {notifications.length > 0 && (
-                  <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 10 }}>
+            {inboxSub === "alerts" && (
+              <div className="v2-card">
+                <div className="v2-card-head">
+                  <h3>Alerts</h3>
+                  {unreadCount > 0 && (
                     <button type="button" className="btn btn-sm" onClick={() => void markAllRead()}>
                       Mark all read
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
                 {notifications.length === 0 ? (
-                  <div className="empty-calm">
-                    <h3>No alerts right now</h3>
-                    <p>Alerts for due-today tasks, day-before bills/bookings, and overdue payments appear here.</p>
-                  </div>
+                  <p className="v2-empty-sm">No alerts fired yet. Configure Web Push in Connections for background tray alerts.</p>
                 ) : (
-                  <div className="rows-list">
-                    {notifications.map((n) => {
-                      const linked = n.reminderId ? reminders.find((r) => r.id === n.reminderId) : undefined;
-                      const isSec = isSecurityAlertText(linked?.taskCategory ?? "IMPORTANT_WORK", n.title, linked?.subject ?? "");
-                      const sub = !isSec && isDayBeforeAlertCandidate(linked?.taskCategory ?? "IMPORTANT_WORK", n.title, linked?.subject ?? "")
-                        ? getBillingSubLabel(n.title, linked?.subject ?? "")
-                        : "Alert";
-                      return (
-                        <div
-                          key={n.id}
-                          className={`alert-item ${n.isRead ? "" : "unread"}`}
-                          onClick={() => { if (n.reminderId) setSelectedReminderId(n.reminderId); }}
-                        >
-                          <div className="alert-item-top">
-                            <span className={`tag ${isSec || n.deadlineMillis < todayStart ? "HIGH" : "cat"}`}>
-                              {isSec ? "Security" : n.kind === "FOLLOWUP" ? "Follow-up" : sub}
-                            </span>
-                            <span className="alert-time">{fmtDateOrDateTime(n.firedAtMillis, true, timeZone)}</span>
-                          </div>
-                          <div className="task-title">{n.title}</div>
-                          <div className="task-meta">{n.message}</div>
-                          {n.reminderId && (
-                            <div className="alert-actions" onClick={(e) => e.stopPropagation()}>
-                              <button type="button" className="btn btn-sm btn-primary" onClick={() => void patchReminder(n.reminderId!, "done")}>
-                                Mark done
-                              </button>
-                              <button type="button" className="btn btn-sm" onClick={() => void patchReminder(n.reminderId!, "snooze_1h")}>
-                                Snooze 1h
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  notifications.slice(0, visibleCount).map((n) => (
+                    <div
+                      key={n.id}
+                      className={`alert-item ${n.isRead ? "" : "unread"}`}
+                      onClick={() => {
+                        if (n.reminderId) setPendingFocusId(n.reminderId);
+                      }}
+                    >
+                      <div className="alert-item-top">
+                        <strong>{n.title}</strong>
+                        <span className="alert-time">{fmtShortDate(n.firedAtMillis, timeZone)}</span>
+                      </div>
+                      <p className="v2-empty-sm">{n.message}</p>
+                    </div>
+                  ))
                 )}
-              </>
+              </div>
             )}
 
-            {/* ===== TAB: ALL MAIL ===== */}
-            {tab === "mail" && (
-              <>
+            {inboxSub === "done" && (
+              <div className="v2-card">
+                {doneList.length === 0 ? (
+                  <div className="v2-empty-card">
+                    <h3>No completed tasks yet</h3>
+                    <p className="v2-empty-sm">Tasks you mark Done appear here with Undo.</p>
+                  </div>
+                ) : (
+                  <>
+                    {doneList.slice(0, visibleCount).map((r) => (
+                      <ReminderRow
+                        key={r.id}
+                        reminder={r}
+                        now={now}
+                        timeZone={timeZone}
+                        primaryEmail={user.email}
+                        highlighted={highlightedId === r.id}
+                        onSelect={(sel) => setSelectedReminderId(sel.id)}
+                        onDone={(id) => void patchReminder(id, "done")}
+                        onReopen={(id) => void patchReminder(id, "reopen")}
+                      />
+                    ))}
+                    {doneList.length > visibleCount && (
+                      <div className="load-more-row">
+                        <button type="button" className="btn" onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}>
+                          Show more ({doneList.length - visibleCount} remaining)
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {inboxSub === "mail" && (
+              <div>
                 <form
                   className="mail-toolbar"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    void loadMail({ reset: true, q: mailQuery, includeAll: mailIncludeAll, accountId: mailAccountId });
+                    void loadMail({ reset: true });
                   }}
                 >
                   <input
                     type="search"
-                    placeholder="Search Gmail (subject, sender, keyword)…"
+                    placeholder="Search Gmail (live, never stored)…"
                     value={mailQuery}
                     onChange={(e) => setMailQuery(e.target.value)}
                   />
                   {mailAccounts.length > 1 && (
                     <select
+                      aria-label="Gmail account"
                       value={mailAccountId}
                       onChange={(e) => {
-                        const nextId = Number(e.target.value);
-                        setMailAccountId(nextId);
-                        void loadMail({ reset: true, accountId: nextId });
+                        const id = Number(e.target.value);
+                        setMailAccountId(id);
+                        void loadMail({ reset: true, accountId: id });
                       }}
                     >
                       {mailAccounts.map((a) => (
@@ -1695,137 +1986,167 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                       type="checkbox"
                       checked={mailIncludeAll}
                       onChange={(e) => {
-                        const next = e.target.checked;
-                        setMailIncludeAll(next);
-                        void loadMail({ reset: true, includeAll: next });
+                        setMailIncludeAll(e.target.checked);
+                        void loadMail({ reset: true, includeAll: e.target.checked });
                       }}
                     />
-                    Include Trash &amp; Spam
+                    All labels
                   </label>
                   <button type="submit" className="btn btn-primary btn-sm" disabled={mailLoading}>
                     {mailLoading ? "Loading…" : "Search"}
                   </button>
                 </form>
 
-                {mailError && (
-                  <div className="sync-banner error" role="alert">
-                    <span>{mailError}</span>
-                    <div className="sync-banner-actions">
-                      <a
-                        className="btn btn-primary btn-sm"
-                        href={`/api/auth/google?mode=gmail&hint=${encodeURIComponent(activeAccountEmail)}`}
-                      >
-                        Reconnect
-                      </a>
-                      <button type="button" className="btn btn-sm" onClick={() => void loadMail({ reset: true })}>
-                        Retry
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {mailItems.length > 0 && (
+                {mailError && <div className="sync-banner error">{mailError}</div>}
+                {mailLoadedOnce && !mailError && (
                   <div className="mail-count">
-                    Showing {mailItems.length} of ~{Math.max(mailEstimate, mailItems.length)} email{mailItems.length === 1 ? "" : "s"}
+                    Showing {mailItems.length}{mailEstimate > mailItems.length ? ` of ~${mailEstimate}` : ""} emails
                   </div>
                 )}
 
                 <div className="mail-list">
-                  {mailLoading && mailItems.length === 0 ? (
-                    <div className="empty-calm"><h3>Loading Gmail…</h3><p>Fetching your messages live.</p></div>
-                  ) : mailItems.length === 0 ? (
-                    <div className="empty-calm"><h3>No emails found</h3><p>Try clearing your search filter.</p></div>
-                  ) : (
-                    mailItems.map((m) => {
-                      const badges = m.labels.filter((l) => DISPLAY_LABELS.has(l)).slice(0, 3);
-                      return (
-                        <div key={`${m.accountEmail}:${m.externalId}`} className="mail-row">
-                          <div className="mail-row-head">
-                            <div className="mail-row-subject">{m.subject}</div>
-                            <div className="mail-row-date">{fmtDateOrDateTime(m.receivedAtMillis, true, timeZone)}</div>
-                          </div>
-                          <div className="task-meta">From: {m.sender || m.accountEmail}</div>
-                          {m.snippet && <div className="mail-row-snippet">{cleanDisplayText(m.snippet)}</div>}
-                          <div className="mail-row-foot">
-                            {badges.map((lbl) => (
-                              <span key={lbl} className="tag src">{formatGmailLabel(lbl)}</span>
-                            ))}
-                            {m.reminderId && (
-                              <button type="button" className="btn btn-sm" onClick={() => setSelectedReminderId(m.reminderId!)}>
-                                View deadline
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm push"
-                              onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
-                            >
-                              Open mail
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
+                  {mailItems.map((m) => (
+                    <article
+                      key={`${m.accountEmail}:${m.externalId}`}
+                      className="mail-row"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          void openMailViewer("EMAIL", m.accountEmail, m.externalId, m.subject, m.reminderId ?? undefined);
+                        }
+                      }}
+                    >
+                      <div className="mail-row-head">
+                        <span className="mail-row-subject">{m.subject || "(No subject)"}</span>
+                        <span className="mail-row-date">{fmtShortDate(m.receivedAtMillis, timeZone)}</span>
+                      </div>
+                      <div className="review-card-meta">{m.sender}</div>
+                      <div className="mail-row-snippet">{cleanDisplayText(m.snippet)}</div>
+                      <div className="mail-row-foot">
+                        {m.reminderId && <span className="tag LOW">Tracked task</span>}
+                        {m.labels.filter((l) => DISPLAY_LABELS.has(l)).slice(0, 3).map((l) => (
+                          <span key={l} className="tag src">{formatGmailLabel(l)}</span>
+                        ))}
+                      </div>
+                    </article>
+                  ))}
                 </div>
 
                 {mailNextToken && (
                   <div className="load-more-row">
                     <button
                       type="button"
-                      className="btn btn-primary"
+                      className="btn"
                       disabled={mailLoading}
-                      onClick={() => void loadMail({ reset: false, pageToken: mailNextToken })}
+                      onClick={() => void loadMail({ pageToken: mailNextToken })}
                     >
                       {mailLoading ? "Loading…" : "Load more emails"}
                     </button>
                   </div>
                 )}
-              </>
+              </div>
             )}
-          </main>
+          </section>
+        )}
 
-          {/* Desktop right rail matching mockup */}
-          {tab === "today" && (
-            <RightRailPanels
-              reviewItems={reviewItems}
-              dateChangedItems={dateChangedItems}
+        {/* ===== TAB: CALENDAR ===== */}
+        {tab === "calendar" && (
+          <section aria-label="Calendar">
+            <div className="v2-greeting" style={{ marginBottom: 16 }}>
+              <h1>Calendar</h1>
+              <p>Inspect deadlines by day or open them straight in Google Calendar.</p>
+            </div>
+            <CalendarView
+              reminders={reminders}
               timeZone={timeZone}
-              onConfirmTask={(id) => void patchReminder(id, "confirm_task")}
-              onNotDeadline={(id) => void patchReminder(id, "not_important")}
-              onOpenMail={handleOpenMail}
-              onSeeAllReview={() => setTab("review")}
+              onSelectTask={(id) => setSelectedReminderId(id)}
+              onDone={(id) => void patchReminder(id, "done")}
             />
-          )}
-        </div>
-      </div>
+          </section>
+        )}
 
-      {/* Mobile floating add button + 4-item bottom nav matching mockup */}
-      <button
-        type="button"
-        className="mobile-fab"
-        aria-label="Add reminder"
-        onClick={() => setAddOpen(true)}
-      >
-        +
-      </button>
+        {/* ===== TAB: INSIGHTS ===== */}
+        {tab === "insights" && (
+          <section aria-label="Insights">
+            <div className="v2-greeting" style={{ marginBottom: 16 }}>
+              <h1>Insights</h1>
+              <p>Flat 2D charts built strictly from your saved tasks, reviews, and sync runs.</p>
+            </div>
+            <InsightsView
+              accounts={accounts}
+              timeZone={timeZone}
+              onSelectTask={(id) => setSelectedReminderId(id)}
+            />
+          </section>
+        )}
 
-      <nav className="bottom-nav" aria-label="Mobile navigation">
-        <button type="button" className={`bnav-btn ${tab === "today" ? "active" : ""}`} onClick={() => setTab("today")}>
-          Today
-        </button>
-        <button type="button" className={`bnav-btn ${tab === "upcoming" ? "active" : ""}`} onClick={() => setTab("upcoming")}>
-          Upcoming
-        </button>
-        <button type="button" className={`bnav-btn ${tab === "review" ? "active" : ""}`} onClick={() => setTab("review")}>
-          Review{reviewItems.length > 0 ? ` (${reviewItems.length})` : ""}
-        </button>
-        <button type="button" className={`bnav-btn ${moreOpen || ["bills", "done", "mail", "notifications"].includes(tab) ? "active" : ""}`} onClick={() => setMoreOpen(true)}>
-          More
-        </button>
+        {/* ===== TAB: CONNECTIONS ===== */}
+        {tab === "connections" && (
+          <section aria-label="Connections">
+            <div className="v2-greeting" style={{ marginBottom: 16 }}>
+              <h1>Connections</h1>
+              <p>Manage Gmail accounts, optional reply permission, Android notification sources, alerts, and privacy.</p>
+            </div>
+            <ConnectionsView
+              accounts={accounts}
+              activeAccountEmail={activeAccountEmail}
+              senderRules={senderRules}
+              syncing={syncing}
+              dark={dark}
+              aiConfigured={aiConfigured}
+              canInstallApp={Boolean(installPrompt)}
+              isStandalone={isStandalone}
+              updateAvailable={Boolean(updateAvailable)}
+              checkingUpdate={checkingUpdate}
+              appVersionLabel={appVersionLabel}
+              updateStatusText={updateStatusText}
+              androidDownloadUrl={androidDownloadUrl}
+              androidVersionName={androidVersionName}
+              onInstallApp={() => void handleInstallApp()}
+              onCheckForUpdates={() => void handleManualUpdateCheck()}
+              onApplyUpdate={applyWebUpdate}
+              onSwitchAccount={(acct) => void switchAccount(acct)}
+              onUnlinkAccount={(acct) => void unlinkAccount(acct)}
+              onAddAccount={() => setAddAccountConsentOpen(true)}
+              onSync={() => void syncGmail()}
+              onRepairSync={() => void syncGmail(undefined, undefined, true)}
+              onCleanupNoise={() => void cleanupNoise()}
+              onOpenNotifications={() => setNotifSettingsOpen(true)}
+              onOpenRules={() => {
+                setSenderRulesOpen(true);
+                void loadSenderRules();
+              }}
+              onToggleDark={() => setDark((d) => !d)}
+              onSignOut={() => void signOut()}
+              onDeleteAccount={() => void deleteAccount()}
+            />
+          </section>
+        )}
+      </main>
+
+      {/* Mobile Bottom Nav (4 items, 46px+ touch targets) */}
+      <nav className="v2-bottom-nav" aria-label="Mobile navigation">
+        {([
+          ["today", "Today"],
+          ["inbox", "Inbox"],
+          ["calendar", "Calendar"],
+          ["insights", "Insights"]
+        ] as Array<[MainTab, string]>).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            className={`v2-bnav-btn ${tab === k ? "active" : ""}`}
+            onClick={() => setTab(k)}
+          >
+            {label}
+          </button>
+        ))}
       </nav>
 
-      {/* Slide-over detail panel (desktop) / bottom sheet (mobile) */}
+      {/* Side Panel (Desktop) / Bottom Sheet (Mobile) */}
       {selectedReminder && (
         <ReminderDetailPanel
           reminder={selectedReminder}
@@ -1838,84 +2159,38 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           onSnooze={(id) => void patchReminder(id, "snooze_1h")}
           onNotDeadline={(id) => void patchReminder(id, "not_important")}
           onConfirmTask={(id) => void patchReminder(id, "confirm_task")}
+          onMarkCorrect={(id) => void patchReminder(id, "mark_correct")}
           onRemove={(id) => void removeReminder(id)}
           onOpenMail={handleOpenMail}
           onSaveDate={saveReminderDate}
-          onSenderRule={(s, rule) => void saveSenderRule(s, rule)}
+          onSenderRule={(sender, rule) => void saveSenderRule(sender, rule)}
         />
       )}
 
-      {/* Heads-up toast */}
-      {activeToast && (
-        <div className="wa-stack" role="status" aria-live="polite">
-          <div
-            className="wa-toast"
-            onClick={() => {
-              if (activeToast.reminderId) setSelectedReminderId(activeToast.reminderId);
-              setToasts((prev) => prev.filter((x) => x.id !== activeToast.id));
-            }}
-            style={{ cursor: activeToast.reminderId ? "pointer" : "default" }}
-          >
-            <div className="wa-toast-head">
-              <div className="wa-toast-kicker">
-                MailMind · {activeToast.kind === "FOLLOWUP" ? "Completed?" : activeToast.kind === "MORNING" ? "Morning" : "Due"}
-              </div>
-              <button
-                type="button"
-                className="icon-close"
-                aria-label="Dismiss notification"
-                onClick={(e) => { e.stopPropagation(); setToasts((prev) => prev.filter((x) => x.id !== activeToast.id)); }}
-              >
-                &times;
-              </button>
-            </div>
-            <div className="wa-toast-title">{activeToast.title}</div>
-            <div className="wa-toast-msg">{activeToast.message}</div>
-            {activeToast.reminderId && (
-              <div className="wa-toast-actions" onClick={(e) => e.stopPropagation()}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "done")}>
-                  Done
-                </button>
-                <button type="button" className="btn btn-sm" onClick={() => void patchReminder(activeToast.reminderId!, "snooze_1h")}>
-                  +1h
-                </button>
-                {extraToastCount > 0 && (
-                  <button type="button" className="btn btn-sm push" onClick={() => { setTab("notifications"); setToasts([]); }}>
-                    +{extraToastCount} more
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
+      {/* Lazy-loaded Mail Viewer with opt-in Reply confirmation */}
+      {mailDetail?.open && (
+        <MailViewerModal
+          mailDetail={mailDetail}
+          accountEmail={mailAccountForViewer?.email || activeAccountEmail}
+          sendEnabled={Boolean(mailAccountForViewer?.send_enabled)}
+          timeZone={timeZone}
+          isMobile={isMobile}
+          onClose={() => setMailDetail(null)}
+          onMarkDone={(id) => void patchReminder(id, "done")}
+          onSenderRule={(sender, rule) => void saveSenderRule(sender, rule)}
+        />
       )}
 
-      <WorkDoneDrawer
-        open={drawerOpen}
-        allDoneCount={doneList.length}
-        chartRange={chartRange}
-        chartValue={chartValue}
-        workDone={workDone}
+      <AddReminderModal
+        open={addOpen}
         timeZone={timeZone}
-        onClose={() => setDrawerOpen(false)}
-        onChangeRange={(r) => {
-          setChartRange(r);
-          const nowStr = toYmdWithOffset(Date.now(), tzOffset, timeZone);
-          setChartValue(r === "day" ? nowStr : r === "month" ? nowStr.slice(0, 7) : nowStr.slice(0, 4));
-        }}
-        onChangeValue={setChartValue}
-        onDone={(id) => void patchReminder(id, "done")}
-        onReopen={(id) => void patchReminder(id, "reopen")}
-        onRemove={(id) => void removeReminder(id)}
+        onClose={() => setAddOpen(false)}
+        onSave={saveManualReminder}
       />
 
-      <MailViewerModal
-        mailDetail={mailDetail}
-        timeZone={timeZone}
-        isMobile={isMobile}
-        onClose={() => setMailDetail(null)}
-        onMarkDone={(id) => void patchReminder(id, "done")}
-        onSenderRule={(s, rule) => void saveSenderRule(s, rule)}
+      <AddAccountConsentModal
+        open={addAccountConsentOpen}
+        onClose={() => setAddAccountConsentOpen(false)}
       />
 
       <SenderRulesModal
@@ -1929,40 +2204,6 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
       <NotificationsModal
         open={notifSettingsOpen}
         onClose={() => setNotifSettingsOpen(false)}
-      />
-
-      <AddAccountConsentModal
-        open={addAccountConsentOpen}
-        onClose={() => setAddAccountConsentOpen(false)}
-      />
-
-      <AddReminderModal
-        open={addOpen}
-        timeZone={timeZone}
-        onClose={() => setAddOpen(false)}
-        onSave={saveManualReminder}
-      />
-
-      <MoreSheet
-        open={moreOpen}
-        accounts={accounts}
-        activeAccountEmail={activeAccountEmail}
-        unreadCount={unreadCount}
-        doneCount={doneList.length}
-        billsCount={billsList.length}
-        dark={dark}
-        syncing={syncing}
-        onClose={() => setMoreOpen(false)}
-        onSwitchAccount={(acct) => void switchAccount(acct)}
-        onAddAccount={() => setAddAccountConsentOpen(true)}
-        onNavigate={(nextTab) => setTab(nextTab)}
-        onOpenChart={() => setDrawerOpen(true)}
-        onOpenRules={() => { setSenderRulesOpen(true); void loadSenderRules(); }}
-        onSync={() => void syncGmail()}
-        onToggleDark={() => setDark((d) => !d)}
-        onEnableAlerts={() => setNotifSettingsOpen(true)}
-        onSignOut={() => void signOut()}
-        onDeleteAccount={() => void deleteAccount()}
       />
     </div>
   );

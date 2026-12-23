@@ -5,8 +5,9 @@ interface GmailHeader {
 
 interface GmailPayload {
   mimeType?: string;
+  filename?: string;
   headers?: GmailHeader[];
-  body?: { data?: string };
+  body?: { data?: string; attachmentId?: string; size?: number };
   parts?: GmailPayload[];
 }
 
@@ -21,7 +22,17 @@ interface GmailMessage {
 
 // Scan all non-trash, non-spam mail (Primary, Updates, Promotions, Social, Forums, Archived, Sent).
 export const GMAIL_ALL_MAIL_QUERY = "-in:trash -in:spam";
+// Bound initial sync to recent 30 days so large mailboxes finish in ~15-30 seconds instead of scanning years of old mail.
+export const GMAIL_INITIAL_SYNC_QUERY = "newer_than:30d -in:trash -in:spam";
+// Bound cron fallback scan (when historyId is missing or expired) to the last 7 days.
+export const GMAIL_CRON_FALLBACK_QUERY = "newer_than:7d -in:trash -in:spam";
 const SAFE_PAGE_TOKEN = /^[a-zA-Z0-9_-]{1,256}$/;
+
+export interface PdfAttachmentRef {
+  attachmentId: string;
+  filename: string;
+  size: number;
+}
 
 export interface FetchedGmailMessage {
   externalId: string;
@@ -33,6 +44,7 @@ export interface FetchedGmailMessage {
   receivedAtMillis: number;
   labels: string[];
   isBulk?: boolean;
+  pdfAttachments?: PdfAttachmentRef[];
 }
 
 export interface GmailPageResult {
@@ -191,6 +203,25 @@ function findPart(payload: GmailPayload | undefined, targetMime: string): string
   return "";
 }
 
+function findPdfAttachments(payload: GmailPayload | undefined, out: PdfAttachmentRef[] = []): PdfAttachmentRef[] {
+  if (!payload || out.length >= 2) return out;
+  const filename = (payload.filename ?? "").trim();
+  const mime = (payload.mimeType ?? "").toLowerCase();
+  const isPdf = mime === "application/pdf" || filename.toLowerCase().endsWith(".pdf");
+  const attId = payload.body?.attachmentId?.trim();
+  const size = Number(payload.body?.size ?? 0);
+  if (isPdf && attId && size > 0 && size <= 2 * 1024 * 1024) {
+    out.push({ attachmentId: attId, filename: filename.slice(0, 120) || "attachment.pdf", size });
+  }
+  if (payload.parts) {
+    for (const part of payload.parts) {
+      if (out.length >= 2) break;
+      findPdfAttachments(part, out);
+    }
+  }
+  return out;
+}
+
 function normalizeWhitespace(input: string): string {
   return input.replace(/[ \t]+/g, " ").trim();
 }
@@ -242,7 +273,7 @@ export async function fetchGmailPage(
       slice.map(async (ref) => {
         const msgParams =
           format === "metadata"
-            ? "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date"
+            ? "format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=List-Unsubscribe&metadataHeaders=Precedence&metadataHeaders=Auto-Submitted"
             : "format=full";
         const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ref.id)}?${msgParams}`;
         const msg = await gmailFetchWithBackoff<GmailMessage>(msgUrl, accessToken);
@@ -279,7 +310,8 @@ export async function fetchGmailPage(
           snippet,
           receivedAtMillis: internalDate > 0 ? internalDate : Date.now(),
           labels: msg.labelIds ?? [],
-          isBulk
+          isBulk,
+          pdfAttachments: format === "full" ? findPdfAttachments(msg.payload) : []
         };
       })
     );
@@ -425,6 +457,174 @@ export async function fetchGmailThreadOrMessage(
       return null;
     }
     throw err;
+  }
+}
+
+export async function fetchGmailAttachmentBytes(
+  accessToken: string,
+  messageId: string,
+  attachmentId: string
+): Promise<Buffer | null> {
+  if (!SAFE_GMAIL_ENTITY_ID.test(messageId.trim())) return null;
+  const url = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId.trim())}/attachments/${encodeURIComponent(attachmentId.trim())}`;
+  try {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: "no-store"
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { data?: string; size?: number };
+    if (!data.data || Number(data.size ?? 0) > 2 * 1024 * 1024) return null;
+    const normalized = data.data.replace(/-/g, "+").replace(/_/g, "/");
+    return Buffer.from(normalized, "base64");
+  } catch {
+    return null;
+  }
+}
+
+export async function sendGmailReply(
+  accessToken: string,
+  input: {
+    to: string;
+    subject: string;
+    body: string;
+    threadId?: string;
+    inReplyTo?: string;
+  }
+): Promise<{ id: string; threadId?: string }> {
+  const safeTo = input.to.replace(/[\r\n]+/g, "").trim();
+  const safeSubject = (input.subject.toLowerCase().startsWith("re:") ? input.subject : `Re: ${input.subject}`)
+    .replace(/[\r\n]+/g, " ")
+    .trim();
+  const headers = [
+    `To: ${safeTo}`,
+    `Subject: ${safeSubject}`,
+    "MIME-Version: 1.0",
+    'Content-Type: text/plain; charset="UTF-8"'
+  ];
+  if (input.inReplyTo) {
+    const cleanRef = input.inReplyTo.replace(/[\r\n]+/g, "").trim();
+    headers.push(`In-Reply-To: ${cleanRef}`);
+    headers.push(`References: ${cleanRef}`);
+  }
+  const rawMessage = `${headers.join("\r\n")}\r\n\r\n${input.body.trim()}`;
+  const encoded = Buffer.from(rawMessage, "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  const res = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      raw: encoded,
+      ...(input.threadId ? { threadId: input.threadId } : {})
+    }),
+    cache: "no-store"
+  });
+  if (!res.ok) {
+    throw new Error(`GMAIL_SEND_HTTP_${res.status}`);
+  }
+  return (await res.json()) as { id: string; threadId?: string };
+}
+
+/**
+ * Headers-first Gmail scan: fetches metadata/headers first, skips obvious bulk
+ * promos/newsletters without downloading full bodies, and fetches full payloads
+ * only for likely task/alert candidates.
+ */
+export async function fetchGmailPageSmart(
+  accessToken: string,
+  options: {
+    query?: string;
+    pageToken?: string | null;
+    maxResults?: number;
+  } = {}
+): Promise<GmailPageResult> {
+  const metaPage = await fetchGmailPage(accessToken, {
+    query: options.query,
+    pageToken: options.pageToken,
+    maxResults: options.maxResults,
+    format: "metadata"
+  });
+
+  const needsFull = metaPage.messages.filter((m) => {
+    const isPromo =
+      m.labels.includes("CATEGORY_PROMOTIONS") ||
+      m.labels.includes("CATEGORY_SOCIAL") ||
+      m.labels.includes("CATEGORY_FORUMS");
+    const subjAndSnip = `${m.subject} ${m.snippet}`;
+    const looksLikeHighValue =
+      /\b(security|sign[- ]?in|password|interview|shortlisted|offer|hall ticket|admit card|exam|assignment|assessment|deadline|submit|due|bill|invoice|fee|emi|payment|pnr|ticket|boarding|delivery|arriving|register|apply|scholarship|round|extended|postponed|cancelled|canceled)\b/i.test(
+        subjAndSnip
+      );
+    if (isPromo && !looksLikeHighValue) return false;
+    return looksLikeHighValue || m.labels.includes("IMPORTANT") || m.labels.includes("STARRED") || !m.isBulk;
+  });
+
+  const fullById = new Map<string, FetchedGmailMessage>();
+  const BATCH_SIZE = 3;
+  for (let i = 0; i < needsFull.length; i += BATCH_SIZE) {
+    if (i > 0) await new Promise((r) => setTimeout(r, 150));
+    const slice = needsFull.slice(i, i + BATCH_SIZE);
+    const loaded = await Promise.all(
+      slice.map(async (item) => {
+        try {
+          const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.messageId)}?format=full`;
+          const msg = await gmailFetchWithBackoff<GmailMessage>(msgUrl, accessToken);
+          const headers = msg.payload?.headers ?? [];
+          const headerVal = (name: string) =>
+            headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value?.trim() ?? "";
+          const snippet = normalizeWhitespace(decodeHtmlEntities(msg.snippet ?? ""));
+          const plain = findPart(msg.payload, "text/plain");
+          const html = plain ? "" : findPart(msg.payload, "text/html");
+          const body = plain ? decodeHtmlEntities(plain) : (html ? stripHtml(html) : snippet);
+          const listUnsubscribe = headerVal("List-Unsubscribe");
+          const precedence = headerVal("Precedence").toLowerCase();
+          const autoSubmitted = headerVal("Auto-Submitted").toLowerCase();
+          return {
+            ...item,
+            body,
+            snippet,
+            labels: msg.labelIds ?? item.labels,
+            isBulk: Boolean(
+              listUnsubscribe ||
+              precedence === "bulk" ||
+              precedence === "list" ||
+              precedence === "junk" ||
+              (autoSubmitted && autoSubmitted !== "no")
+            ),
+            pdfAttachments: findPdfAttachments(msg.payload)
+          } as FetchedGmailMessage;
+        } catch {
+          return item;
+        }
+      })
+    );
+    for (const full of loaded) fullById.set(full.messageId, full);
+  }
+
+  return {
+    messages: metaPage.messages.map((m) => fullById.get(m.messageId) ?? m),
+    nextPageToken: metaPage.nextPageToken,
+    resultSizeEstimate: metaPage.resultSizeEstimate
+  };
+}
+
+export async function getGmailProfileHistoryId(accessToken: string): Promise<string | null> {
+  try {
+    const profile = await gmailFetchWithBackoff<{ historyId?: string | number }>(
+      "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+      accessToken
+    );
+    const id = String(profile.historyId ?? "").trim();
+    return /^\d{1,32}$/.test(id) ? id : null;
+  } catch {
+    return null;
   }
 }
 

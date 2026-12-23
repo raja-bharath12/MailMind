@@ -36,7 +36,7 @@ export async function PATCH(
   }
 
   let body: {
-    action?: "done" | "reopen" | "snooze_1h" | "edit" | "confirm_task" | "not_deadline" | "not_important";
+    action?: "done" | "reopen" | "snooze_1h" | "edit" | "confirm_task" | "mark_correct" | "not_deadline" | "not_important";
     title?: string;
     deadlineMillis?: number;
     hasTime?: boolean;
@@ -63,14 +63,21 @@ export async function PATCH(
     return jsonNoStore({ ok: true });
   }
 
-  if (body.action === "confirm_task") {
+  if (body.action === "confirm_task" || body.action === "mark_correct") {
     await sql`
       UPDATE reminders
-      SET needs_review = FALSE, review_reason = '', confidence = 100, is_unsure = FALSE, is_edited = TRUE, status = 'ACTIVE'
+      SET needs_review = FALSE,
+          review_reason = '',
+          review_outcome = 'CORRECT',
+          reviewed_at = ${now},
+          confidence = 100,
+          is_unsure = FALSE,
+          is_edited = TRUE,
+          status = 'ACTIVE'
       WHERE id = ${reminderId} AND user_id = ${user.id}
     `;
     metric("mailmind.reminders.confirmed", 1, { outcome: "success" });
-    return jsonNoStore({ ok: true });
+    return jsonNoStore({ ok: true, reviewOutcome: "CORRECT" });
   }
 
   if (body.action === "not_deadline" || body.action === "not_important") {
@@ -80,7 +87,11 @@ export async function PATCH(
     await sql`DELETE FROM notifications WHERE reminder_id = ${reminderId} AND user_id = ${user.id}`;
     await sql`
       UPDATE reminders
-      SET status = 'DISMISSED', needs_review = FALSE, completed_at_millis = 0
+      SET status = 'DISMISSED',
+          needs_review = FALSE,
+          review_outcome = 'NOT_DEADLINE',
+          reviewed_at = ${now},
+          completed_at_millis = 0
       WHERE id = ${reminderId} AND user_id = ${user.id}
     `;
 
@@ -159,6 +170,8 @@ export async function PATCH(
         is_unsure = FALSE,
         needs_review = FALSE,
         review_reason = '',
+        review_outcome = 'FIXED_DATE',
+        reviewed_at = ${now},
         confidence = 100,
         is_edited = TRUE,
         notified_main_at = CASE WHEN ${cleanDeadline} IS NOT NULL THEN 0 ELSE notified_main_at END,

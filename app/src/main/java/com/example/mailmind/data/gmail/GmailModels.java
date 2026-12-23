@@ -77,4 +77,30 @@ public final class GmailModels {
         @SerializedName("value")
         public String value;
     }
+
+    public static class ProfileResponse {
+        @SerializedName("historyId")
+        public String historyId;
+    }
+
+    public static class HistoryListResponse {
+        @SerializedName("history")
+        public List<HistoryRecord> history;
+
+        @SerializedName("nextPageToken")
+        public String nextPageToken;
+
+        @SerializedName("historyId")
+        public String historyId;
+    }
+
+    public static class HistoryRecord {
+        @SerializedName("messagesAdded")
+        public List<HistoryMessageAdded> messagesAdded;
+    }
+
+    public static class HistoryMessageAdded {
+        @SerializedName("message")
+        public MessageRef message;
+    }
 }

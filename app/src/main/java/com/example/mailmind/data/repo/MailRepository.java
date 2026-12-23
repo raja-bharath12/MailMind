@@ -259,6 +259,21 @@ public class MailRepository {
                 .getLong(Constants.KEY_LAST_SYNC_MILLIS, 0L);
     }
 
+    private String getLastHistoryId() {
+        return appContext.getSharedPreferences(Constants.PREFS_SESSION, Context.MODE_PRIVATE)
+                .getString(Constants.KEY_LAST_HISTORY_ID, null);
+    }
+
+    private void saveLastHistoryId(String historyId) {
+        if (historyId == null || historyId.trim().isEmpty()) {
+            return;
+        }
+        appContext.getSharedPreferences(Constants.PREFS_SESSION, Context.MODE_PRIVATE)
+                .edit()
+                .putString(Constants.KEY_LAST_HISTORY_ID, historyId.trim())
+                .apply();
+    }
+
     private void requestTokenAndSync(
             @NonNull String accountEmail,
             boolean allowRetryOnUnauthorized,
@@ -295,6 +310,8 @@ public class MailRepository {
     ) {
         executor.execute(() -> {
             try {
+                long lastSync = getLastSyncMillis();
+                String lastHistoryId = getLastHistoryId();
                 GmailSource source = new GmailSource(
                         gmailClient,
                         accountEmail,
@@ -303,7 +320,9 @@ public class MailRepository {
                         Constants.GMAIL_LATEST_COUNT,
                         true
                 );
-                List<RawMessage> messages = source.fetchRecent(0L);
+                // Fast path: Gmail History API when historyId exists; else fallback to after:<lastSync> / full sync.
+                GmailSource.FetchResult fetchResult = source.fetchIncremental(lastSync, lastHistoryId);
+                List<RawMessage> messages = fetchResult.messages;
                 long now = System.currentTimeMillis();
                 int remindersFound = 0;
 
@@ -329,7 +348,9 @@ public class MailRepository {
                     }
                 }
 
+                // Persist historyId & lastSyncMillis only after all fetched messages finish cleanly.
                 saveLastSyncMillis(now);
+                saveLastHistoryId(fetchResult.nextHistoryId);
                 int scannedCount = messages.size();
                 int foundCount = remindersFound;
                 mainHandler.post(() -> callback.onSuccess(scannedCount, foundCount, now));

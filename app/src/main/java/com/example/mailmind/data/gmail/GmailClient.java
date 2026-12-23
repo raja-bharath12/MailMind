@@ -13,7 +13,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
@@ -30,7 +32,21 @@ public class GmailClient {
     private static final String TAG = "GmailClient";
     private static final String FORMAT_METADATA = "metadata";
     private static final String FORMAT_FULL = "full";
-    private static final List<String> METADATA_HEADERS = Arrays.asList("From", "Subject", "Date");
+    private static final List<String> METADATA_HEADERS = Arrays.asList("From", "Subject", "Date", "List-Unsubscribe", "Auto-Submitted");
+
+    public static final class HistorySyncResult {
+        @NonNull
+        public final List<String> addedMessageIds;
+        @Nullable
+        public final String latestHistoryId;
+        public final boolean expired;
+
+        public HistorySyncResult(@NonNull List<String> addedMessageIds, @Nullable String latestHistoryId, boolean expired) {
+            this.addedMessageIds = addedMessageIds;
+            this.latestHistoryId = latestHistoryId;
+            this.expired = expired;
+        }
+    }
 
     private final GmailApiService apiService;
 
@@ -118,6 +134,64 @@ public class GmailClient {
             throw new SourceFetchException(ErrorKind.SERVER, 200, "Empty Gmail message response");
         }
         return body;
+    }
+
+    @Nullable
+    public String getProfileHistoryId(@NonNull String accessToken) {
+        String bearer = "Bearer " + accessToken;
+        GmailModels.ProfileResponse profile = executeWithBackoff(() -> apiService.getProfile(bearer));
+        if (profile == null || profile.historyId == null || profile.historyId.trim().isEmpty()) {
+            return null;
+        }
+        return profile.historyId.trim();
+    }
+
+    @NonNull
+    public HistorySyncResult listHistoryAddedIds(@NonNull String accessToken, @NonNull String startHistoryId) {
+        String bearer = "Bearer " + accessToken;
+        Set<String> ids = new LinkedHashSet<>();
+        String latestHistoryId = startHistoryId;
+        String pageToken = null;
+        int guard = 0;
+
+        while (guard++ < 10) {
+            final String token = pageToken;
+            Response<GmailModels.HistoryListResponse> response;
+            try {
+                response = apiService.listHistory(bearer, startHistoryId, "messageAdded", token).execute();
+            } catch (IOException e) {
+                throw new SourceFetchException(ErrorKind.NETWORK, 0, "Network error reaching Gmail History API", e);
+            }
+            if (response.code() == 404) {
+                // History ID expired; caller falls back to query/full sync.
+                return new HistorySyncResult(Collections.emptyList(), null, true);
+            }
+            if (!response.isSuccessful()) {
+                throw mapHttpError(response.code());
+            }
+            GmailModels.HistoryListResponse body = response.body();
+            if (body == null) {
+                break;
+            }
+            if (body.historyId != null && !body.historyId.trim().isEmpty()) {
+                latestHistoryId = body.historyId.trim();
+            }
+            if (body.history != null) {
+                for (GmailModels.HistoryRecord rec : body.history) {
+                    if (rec == null || rec.messagesAdded == null) continue;
+                    for (GmailModels.HistoryMessageAdded added : rec.messagesAdded) {
+                        if (added != null && added.message != null && added.message.id != null && !added.message.id.isEmpty()) {
+                            ids.add(added.message.id);
+                        }
+                    }
+                }
+            }
+            if (body.nextPageToken == null || body.nextPageToken.trim().isEmpty()) {
+                break;
+            }
+            pageToken = body.nextPageToken.trim();
+        }
+        return new HistorySyncResult(new ArrayList<>(ids), latestHistoryId, false);
     }
 
     @Nullable

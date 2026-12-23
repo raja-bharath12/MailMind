@@ -19,7 +19,7 @@ export async function GET(request: NextRequest) {
   `) as Array<{ timezone?: string; ai_consent?: boolean }>;
 
   const accounts = (await sql`
-    SELECT id, email, display_name, color, enabled, needs_reconnect, last_sync_millis
+    SELECT id, email, display_name, color, enabled, needs_reconnect, COALESCE(send_enabled, FALSE) AS send_enabled, last_sync_millis
     FROM google_accounts
     WHERE user_id = ${user.id}
     ORDER BY id ASC
@@ -30,6 +30,7 @@ export async function GET(request: NextRequest) {
     color: number;
     enabled: boolean;
     needs_reconnect: boolean;
+    send_enabled: boolean;
     last_sync_millis: string | number;
   }>;
 
@@ -43,6 +44,7 @@ export async function GET(request: NextRequest) {
       ...a,
       id: Number(a.id),
       color: Number(a.color ?? 0x3b5bdb),
+      send_enabled: Boolean(a.send_enabled),
       is_primary: a.email.toLowerCase() === user.email.toLowerCase()
     }))
   });

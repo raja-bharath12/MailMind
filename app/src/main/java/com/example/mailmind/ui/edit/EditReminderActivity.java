@@ -82,6 +82,8 @@ public class EditReminderActivity extends AppCompatActivity {
         if (editingReminderId > 0L) {
             binding.toolbar.setTitle(R.string.edit_title_existing);
             repository.observeReminder(editingReminderId).observe(this, this::populateExisting);
+        } else {
+            applySharePrefillExtras();
         }
 
         updateDateTimeLabels();
@@ -89,6 +91,30 @@ public class EditReminderActivity extends AppCompatActivity {
         binding.pickTimeButton.setOnClickListener(v -> openTimePicker());
         binding.useCustomAlertCheckbox.setOnCheckedChangeListener((buttonView, checked) -> updateDateTimeLabels());
         binding.saveButton.setOnClickListener(v -> saveReminder());
+    }
+
+    private void applySharePrefillExtras() {
+        String prefillTitle = getIntent().getStringExtra(Constants.EXTRA_PREFILL_TITLE);
+        String prefillSender = getIntent().getStringExtra(Constants.EXTRA_PREFILL_SENDER);
+        String prefillNote = getIntent().getStringExtra(Constants.EXTRA_PREFILL_NOTE);
+        String prefillCategory = getIntent().getStringExtra(Constants.EXTRA_PREFILL_CATEGORY);
+        long prefillDeadline = getIntent().getLongExtra(Constants.EXTRA_PREFILL_DEADLINE, 0L);
+
+        if (prefillTitle != null && !prefillTitle.trim().isEmpty()) {
+            binding.titleInput.setText(prefillTitle.trim());
+        }
+        if (prefillSender != null && !prefillSender.trim().isEmpty()) {
+            binding.senderInput.setText(prefillSender.trim());
+        }
+        if (prefillNote != null && !prefillNote.trim().isEmpty()) {
+            binding.noteInput.setText(prefillNote.trim());
+        }
+        if (prefillCategory != null && !prefillCategory.trim().isEmpty()) {
+            binding.categoryDropdown.setText(TaskTypeClassifier.displayLabel(prefillCategory), false);
+        }
+        if (prefillDeadline > 0L) {
+            selectedCalendar.setTimeInMillis(prefillDeadline);
+        }
     }
 
     private void populateExisting(ReminderItem item) {

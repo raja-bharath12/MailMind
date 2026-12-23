@@ -13,7 +13,8 @@ import {
   normalizeTimeZone,
   zonedDateTimeToUtcMillis
 } from "./timezone";
-import type { Priority, TaskCategory } from "./types";
+import { extractActionChecklist, isCancellationText } from "./smart_extract";
+import type { ChecklistItem, Priority, TaskCategory } from "./types";
 
 const ACTION_PHRASE_PATTERN =
   /\b(submit(?:ted|ting)?\s+(?:by|before|on|till|until)|submission\s+(?:deadline|due|closes?|by|before|on)|pay\s+(?:by|before|on|now|within)|payment\s+(?:due|by|before)|register\s+(?:by|before|on|now|till)|registration\s+(?:closes?|ends?|deadline|due|by)|apply\s+(?:by|before|on|now|till)|applications?\s+(?:close|deadline|due)|last\s+date(?:\s+to\s+\w+)?|due\s+(?:date|by|on|before|today|tomorrow)|deadline(?:\s+is|\s*:)?|amount\s+due|total\s+due|bill\s+due|exam\s+(?:is\s+)?(?:on|at|scheduled)|viva\s+(?:is\s+)?(?:on|at|scheduled)|interview\s+(?:is\s+)?(?:on|at|scheduled)|scheduled\s+(?:for|on|at)|meeting\s+(?:is\s+)?(?:on|at|scheduled)|postponed\s+to|extended\s+(?:to|till|until)|rescheduled\s+(?:to|for|on)|renews?\s+on|renew\s+by|expires?\s+on|valid\s+(?:till|until)|out\s+for\s+delivery|arriving\s+(?:today|tomorrow|on)|expected\s+delivery|boarding\s+(?:at|time)|departure\s+(?:at|time)|complete\s+(?:by|before|on)|upload\s+(?:by|before|on)|confirm\s+(?:by|before|on)|rsvp\s+(?:by|before))\b/i;
@@ -75,6 +76,8 @@ export interface AnalyzedReminder {
   isUnsure: boolean;
   sourceDeleted: boolean;
   isDeadlineChangeSignal: boolean;
+  isCancelledSignal: boolean;
+  checklist: ChecklistItem[];
 }
 
 export interface ExtractedDeadline {
@@ -538,7 +541,9 @@ export function analyzeEmailMessage(
       reviewReason: "",
       isUnsure: false,
       sourceDeleted: input.labels.includes("TRASH"),
-      isDeadlineChangeSignal: false
+      isDeadlineChangeSignal: false,
+      isCancelledSignal: false,
+      checklist: []
     };
   }
 
@@ -647,7 +652,9 @@ export function analyzeEmailMessage(
     reviewReason: needsReview ? (reasons[0] ?? "Low confidence — please confirm if this is a task.") : "",
     isUnsure: needsReview || extracted.isAmbiguousNumeric,
     sourceDeleted: input.labels.includes("TRASH"),
-    isDeadlineChangeSignal: isDeadlineExtensionText(`${input.subject} ${extracted.sourceSentence}`)
+    isDeadlineChangeSignal: isDeadlineExtensionText(`${input.subject} ${extracted.sourceSentence}`),
+    isCancelledSignal: isCancellationText(`${input.subject} ${extracted.sourceSentence} ${input.body.slice(0, 400)}`),
+    checklist: extractActionChecklist(`${input.subject}\n${input.body.slice(0, 4000)}`)
   };
 }
 

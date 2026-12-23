@@ -27,6 +27,13 @@ export interface SessionUser {
   timezone?: string;
 }
 
+export type ReviewOutcome = "" | "CORRECT" | "NOT_DEADLINE" | "FIXED_DATE";
+
+export interface ChecklistItem {
+  label: string;
+  url?: string;
+}
+
 export interface ReminderDTO {
   id: number;
   sourceType: SourceType;
@@ -49,6 +56,10 @@ export interface ReminderDTO {
   confidence: number;
   needsReview: boolean;
   reviewReason: string;
+  reviewOutcome: ReviewOutcome;
+  reviewedAt: number;
+  isCancelled: boolean;
+  checklist: ChecklistItem[];
   isEdited: boolean;
   status: ReminderStatus;
   completedAtMillis: number;

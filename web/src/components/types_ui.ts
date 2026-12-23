@@ -6,6 +6,7 @@ export interface AccountInfo {
   is_primary?: boolean;
   enabled: boolean;
   needs_reconnect: boolean;
+  send_enabled?: boolean;
   last_sync_millis: string | number;
 }
 

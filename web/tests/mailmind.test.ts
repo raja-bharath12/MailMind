@@ -36,6 +36,10 @@ import {
   isWithinQuietHours
 } from "../src/lib/notify_schedule";
 import { isValidPushEndpoint } from "../src/lib/push";
+import { rankTopTasks } from "../src/lib/prioritize";
+import { computeInsights } from "../src/lib/insights";
+import { extractActionChecklist, extractTextFromPdfBuffer, isCancellationText } from "../src/lib/smart_extract";
+import zlib from "node:zlib";
 
 // Fixed IST anchor: 2026-12-23 09:00:00 IST (03:30:00 UTC)
 const IST_ANCHOR = Date.UTC(2026, 11, 23, 3, 30, 0);
@@ -532,4 +536,122 @@ test("scheduler: quiet hours wrap, skips DONE/needsReview/snoozed/stale, fires d
     }).length,
     0
   );
+});
+
+test("Phase 2: rankTopTasks orders by urgency, consequence, sender, and effort with reasons", () => {
+  const base = {
+    sourceType: "EMAIL" as const,
+    sourceId: "student@college.edu",
+    externalId: "x",
+    subject: "",
+    sourceSentence: "",
+    previousDeadlineMillis: 0,
+    deadlineChangedAt: 0,
+    hasTime: true,
+    customRemindAtMillis: 0,
+    morningReminderEnabled: true,
+    followupCheckEnabled: true,
+    priority: "MEDIUM" as const,
+    score: 50,
+    confidence: 90,
+    needsReview: false,
+    reviewReason: "",
+    reviewOutcome: "" as const,
+    reviewedAt: 0,
+    isCancelled: false,
+    checklist: [],
+    isEdited: false,
+    status: "ACTIVE" as const,
+    completedAtMillis: 0,
+    notifiedMainAt: 0,
+    notifiedFollowupAt: 0,
+    isUnsure: false,
+    sourceDeleted: false,
+    createdAt: IST_ANCHOR
+  };
+
+  const ranked = rankTopTasks(
+    [
+      { ...base, id: 1, title: "Club meetup", taskCategory: "MEETING", sender: "Friend", deadlineMillis: IST_ANCHOR + 5 * 86_400_000 },
+      { ...base, id: 2, title: "DBMS Exam", taskCategory: "ASSESSMENT", sender: "Exam Cell <exam@college.edu>", deadlineMillis: IST_ANCHOR + 4 * 3_600_000 },
+      { ...base, id: 3, title: "Pay semester fee", taskCategory: "PAYMENT", sender: "Accounts <fees@college.edu>", deadlineMillis: IST_ANCHOR + 8 * 3_600_000 }
+    ],
+    IST_ANCHOR,
+    "Asia/Kolkata",
+    3
+  );
+  assert.equal(ranked.length, 3);
+  assert.equal(ranked[0].reminder.id, 2);
+  assert.ok(ranked[0].reason.includes("Exam"));
+  assert.ok(ranked[0].reason.includes("College sender"));
+});
+
+test("Phase 3: computeInsights calculates exact status/accuracy/sync counts with no fake numbers", () => {
+  const res = computeInsights({
+    range: "month",
+    nowMillis: IST_ANCHOR,
+    timeZone: "Asia/Kolkata",
+    tasks: [
+      {
+        id: 1, title: "Assignment 1", taskCategory: "ASSESSMENT", subject: "", sourceSentence: "", sender: "Prof",
+        sourceType: "EMAIL", sourceId: "u@college.edu",
+        deadlineMillis: IST_ANCHOR - 2 * 3_600_000, hasTime: true,
+        completedAtMillis: IST_ANCHOR - 3 * 3_600_000, // On time
+        status: "DONE", needsReview: false, isCancelled: false,
+        reviewOutcome: "CORRECT", reviewedAt: IST_ANCHOR - 3_600_000, createdAt: IST_ANCHOR - 86_400_000
+      },
+      {
+        id: 2, title: "Assignment 2", taskCategory: "ASSESSMENT", subject: "", sourceSentence: "", sender: "Prof",
+        sourceType: "EMAIL", sourceId: "u@college.edu",
+        deadlineMillis: IST_ANCHOR - 5 * 3_600_000, hasTime: true,
+        completedAtMillis: IST_ANCHOR - 1 * 3_600_000, // Late
+        status: "DONE", needsReview: false, isCancelled: false,
+        reviewOutcome: "FIXED_DATE", reviewedAt: IST_ANCHOR - 2 * 3_600_000, createdAt: IST_ANCHOR - 86_400_000
+      },
+      {
+        id: 3, title: "Overdue Bill", taskCategory: "PAYMENT", subject: "", sourceSentence: "Electricity bill ₹1200 due", sender: "TNEB",
+        sourceType: "EMAIL", sourceId: "u@gmail.com",
+        deadlineMillis: IST_ANCHOR - 86_400_000, hasTime: false,
+        completedAtMillis: 0,
+        status: "ACTIVE", needsReview: false, isCancelled: false,
+        reviewOutcome: "", reviewedAt: 0, createdAt: IST_ANCHOR - 2 * 86_400_000
+      }
+    ],
+    syncRuns: [
+      { accountEmail: "u@college.edu", scanned: 25, filtered: 20, needsReview: 2, tasksCreated: 3, createdAt: IST_ANCHOR }
+    ]
+  });
+
+  assert.equal(res.summary.onTimePct, 50); // 1 on time / 2 completed
+  assert.equal(res.summary.missedCount, 1);
+  assert.equal(res.summary.accuracyPct, 50); // 1 CORRECT / 2 reviewed
+  assert.equal(res.mailProcessing.find((m) => m.key === "scanned")?.count, 25);
+  assert.equal(res.mailProcessing.find((m) => m.key === "filtered")?.count, 20);
+  assert.equal(res.mailProcessing.find((m) => m.key === "tasks_created")?.count, 3);
+  assert.equal(res.upcomingWorkload.length, 14);
+  assert.equal(res.completedByDay.length, 7);
+  assert.equal(res.completedByDay.reduce((sum, b) => sum + b.count, 0), 2);
+});
+
+test("Phase 5: cancellation detection, redacted checklist extraction, and compressed PDF parsing", () => {
+  assert.equal(isCancellationText("Tomorrow's quiz has been cancelled due to rain."), true);
+  assert.equal(isCancellationText("Cancel your subscription anytime."), false);
+
+  const checklist = extractActionChecklist(
+    "Exam instructions:\n- Bring hall ticket and college ID card\n- Submit PDF at https://portal.college.edu/upload\nOTP 482910"
+  );
+  assert.ok(checklist.length >= 2);
+  assert.ok(checklist.some((i) => i.url === "https://portal.college.edu/upload"));
+  assert.ok(!JSON.stringify(checklist).includes("482910"));
+
+  // Build minimal valid FlateDecode PDF containing a deadline string
+  const textStream = "BT /F1 12 Tf (Submit exam form by 30 Dec 2026) Tj ET";
+  const compressed = zlib.deflateSync(Buffer.from(textStream, "latin1"));
+  const pdf = Buffer.concat([
+    Buffer.from("%PDF-1.4\n1 0 obj\n<< /Length " + compressed.length + " /Filter /FlateDecode >>\nstream\n", "latin1"),
+    compressed,
+    Buffer.from("\nendstream\nendobj\n%%EOF", "latin1")
+  ]);
+  const extracted = extractTextFromPdfBuffer(pdf);
+  assert.ok(extracted.includes("Submit exam form by 30 Dec 2026"));
 });

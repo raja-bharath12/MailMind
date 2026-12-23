@@ -13,7 +13,7 @@ import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 import { isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
-import type { Priority, ReminderDTO, TaskCategory } from "@/lib/types";
+import type { ChecklistItem, Priority, ReminderDTO, ReviewOutcome, TaskCategory } from "@/lib/types";
 
 const ALLOWED_CATEGORIES = new Set<TaskCategory>([
   "ASSESSMENT",
@@ -72,6 +72,10 @@ function mapRow(
     confidence: Number(row.confidence ?? 80),
     needsReview: Boolean(row.needs_review ?? false),
     reviewReason: String(row.review_reason ?? ""),
+    reviewOutcome: String(row.review_outcome ?? "") as ReviewOutcome,
+    reviewedAt: Number(row.reviewed_at ?? 0),
+    isCancelled: Boolean(row.is_cancelled ?? false),
+    checklist: parseChecklist(row.checklist_json),
     isEdited,
     status,
     completedAtMillis: Number(row.completed_at_millis),
@@ -81,6 +85,23 @@ function mapRow(
     sourceDeleted: Boolean(row.source_deleted),
     createdAt: Number(row.created_at)
   };
+}
+
+function parseChecklist(raw: unknown): ChecklistItem[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is { label: string; url?: string } => Boolean(x && typeof x === "object" && typeof (x as { label?: unknown }).label === "string"))
+      .slice(0, 6)
+      .map((x) => ({
+        label: x.label.slice(0, 120),
+        ...(typeof x.url === "string" && x.url.startsWith("https://") ? { url: x.url } : {})
+      }));
+  } catch {
+    return [];
+  }
 }
 
 export async function GET(request: NextRequest) {

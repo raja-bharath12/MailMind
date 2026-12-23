@@ -19,6 +19,15 @@
     <string name="cd_mailmind_logo">MailMind logo</string>
     <string name="cd_empty_inbox">All caught up</string>
     <string name="menu_sign_out">Sign out</string>
+    <string name="menu_connections">Sources &amp; connections</string>
+    <string name="connections_title">Sources &amp; connections</string>
+    <string name="connections_notif_hint">Pick apps (including SMS apps) whose notifications MailMind may check on this phone. OTPs and full messages are never stored.</string>
+    <string name="connections_open_settings">Notification access settings</string>
+    <string name="connections_sync_consent">Allow syncing extracted task titles &amp; dates to MailMind web (never full messages or OTPs)</string>
+    <string name="connections_apps_heading">Apps allowed for deadline checks</string>
+    <string name="connections_status_enabled">Notification access is enabled</string>
+    <string name="connections_status_disabled">Notification access is off</string>
+    <string name="share_receiver_label">Add to MailMind</string>
 
     <string name="tab_today">Today</string>
     <string name="tab_week">This week</string>

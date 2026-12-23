@@ -1,9 +1,15 @@
 self.addEventListener("install", () => {
-  self.skipWaiting();
+  // Wait for user confirmation ("Update now") before replacing an open tab's worker.
 });
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("push", (event) => {
@@ -47,6 +53,20 @@ self.addEventListener("notificationclick", (event) => {
   const rawId = data.reminderId;
   const reminderId = Number.isInteger(Number(rawId)) && Number(rawId) > 0 ? Number(rawId) : null;
   event.notification.close();
+
+  if (data.kind === "app_update") {
+    event.waitUntil(
+      self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+        for (const client of clients) {
+          if ("navigate" in client && "focus" in client) {
+            return client.navigate(client.url).then((c) => (c ? c.focus() : undefined)).catch(() => client.focus());
+          }
+        }
+        if (self.clients.openWindow) return self.clients.openWindow("/");
+      })
+    );
+    return;
+  }
 
   // Inline Done / Snooze 1h notification buttons update the database directly.
   if (reminderId && (action === "done" || action === "snooze_1h")) {

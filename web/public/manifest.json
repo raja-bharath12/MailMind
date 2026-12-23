@@ -1,11 +1,13 @@
 {
+  "id": "/",
   "name": "MailMind",
   "short_name": "MailMind",
-  "description": "Smart mail & SMS deadline reminders with morning checks, completion follow-ups, and Work Done reports.",
+  "description": "Smart mail & SMS deadline reminders with morning checks, completion follow-ups, and Insights.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#FFFFFF",
-  "theme_color": "#FFFFFF",
+  "background_color": "#F2F6F4",
+  "theme_color": "#0F6E5C",
   "icons": [
     {
       "src": "/icon.svg",

@@ -5,7 +5,16 @@ import { authenticateRequest } from "@/lib/auth";
 import { clampTzOffset, extractSenderKey, getCategoryGroup, shouldKeepActiveReminder } from "@/lib/categories";
 import { buildTokenAad, decryptToken, encryptToken } from "@/lib/crypto";
 import { ensureSchemaUpgrades, getSql } from "@/lib/db";
-import { fetchGmailPage, GMAIL_ALL_MAIL_QUERY, refreshGoogleAccessToken } from "@/lib/gmail";
+import {
+  fetchGmailAttachmentBytes,
+  fetchGmailHistoryAddedMessages,
+  fetchGmailPageSmart,
+  getGmailProfileHistoryId,
+  GMAIL_ALL_MAIL_QUERY,
+  GMAIL_INITIAL_SYNC_QUERY,
+  refreshGoogleAccessToken
+} from "@/lib/gmail";
+import { extractTextFromPdfBuffer, isCancellationText } from "@/lib/smart_extract";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 import { isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
@@ -48,12 +57,14 @@ export async function POST(request: NextRequest) {
 
   let body: {
     pageToken?: string;
+    pendingHistoryId?: string | null;
     accountIndex?: number;
     pageSize?: number;
     tzOffset?: number;
     timezone?: string;
     accountEmail?: string;
     repairExisting?: boolean;
+    scanAll?: boolean;
   } = {};
   try {
     const text = await request.text();
@@ -73,6 +84,11 @@ export async function POST(request: NextRequest) {
     typeof body.pageToken === "string" && SAFE_PAGE_TOKEN.test(body.pageToken.trim())
       ? body.pageToken.trim()
       : null;
+  const incomingPendingHistoryId =
+    typeof body.pendingHistoryId === "string" && /^\d{1,32}$/.test(body.pendingHistoryId.trim())
+      ? body.pendingHistoryId.trim()
+      : null;
+  const scanAll = Boolean(body.scanAll);
   const pageSize = Math.min(50, Math.max(10, Math.trunc(Number(body.pageSize ?? 25) || 25)));
 
   try {
@@ -106,11 +122,11 @@ export async function POST(request: NextRequest) {
     }
 
     const allAccounts = (await sql`
-      SELECT id, email, refresh_token_encrypted
+      SELECT id, email, refresh_token_encrypted, history_id
       FROM google_accounts
       WHERE user_id = ${user.id} AND enabled = TRUE
       ORDER BY id ASC
-    `) as Array<{ id: number; email: string; refresh_token_encrypted: string | null }>;
+    `) as Array<{ id: number; email: string; refresh_token_encrypted: string | null; history_id: string | null }>;
 
     const accounts = onlyAccountEmail
       ? allAccounts.filter((a) => a.email.toLowerCase() === onlyAccountEmail)
@@ -165,6 +181,8 @@ export async function POST(request: NextRequest) {
     let estimatedTotal = 0;
     let nextPageToken: string | null = null;
     let nextAccountIndex = startIdx + 1;
+    let pendingHistoryId: string | null = incomingPendingHistoryId;
+    let usedIncremental = false;
 
     if (!account.refresh_token_encrypted) {
       await sql`UPDATE google_accounts SET needs_reconnect = TRUE WHERE id = ${account.id} AND user_id = ${user.id}`;
@@ -185,31 +203,136 @@ export async function POST(request: NextRequest) {
         }
 
         const accessToken = await refreshGoogleAccessToken(refreshToken);
-        const page = await fetchGmailPage(accessToken, {
-          query: GMAIL_ALL_MAIL_QUERY,
-          pageToken: requestedPageToken,
-          maxResults: pageSize,
-          format: "full"
-        });
-
-        scanned = page.messages.length;
-        estimatedTotal = page.resultSizeEstimate;
-        nextPageToken = page.nextPageToken;
-        if (nextPageToken) {
-          nextAccountIndex = startIdx;
-        }
         const now = Date.now();
+        let pageMessages = [] as Awaited<ReturnType<typeof fetchGmailPageSmart>>["messages"];
 
-        for (const msg of page.messages) {
+        // Fast path: fetch only changes via Gmail History API when history_id is known.
+        if (!repairExisting && !scanAll && !requestedPageToken && account.history_id?.trim()) {
+          try {
+            const delta = await fetchGmailHistoryAddedMessages(accessToken, account.history_id.trim());
+            if (!delta.expired) {
+              usedIncremental = true;
+              pageMessages = delta.messages;
+              scanned = delta.messages.length;
+              estimatedTotal = delta.messages.length;
+              nextPageToken = null;
+              pendingHistoryId = delta.latestHistoryId || account.history_id.trim();
+            }
+          } catch {
+            usedIncremental = false;
+          }
+        }
+
+        if (!usedIncremental) {
+          // Capture Gmail's current historyId before page 1 so emails arriving mid-scan are never missed.
+          if (!requestedPageToken && !pendingHistoryId) {
+            pendingHistoryId = await getGmailProfileHistoryId(accessToken);
+          }
+          const page = await fetchGmailPageSmart(accessToken, {
+            query: repairExisting || scanAll ? GMAIL_ALL_MAIL_QUERY : GMAIL_INITIAL_SYNC_QUERY,
+            pageToken: requestedPageToken,
+            maxResults: pageSize
+          });
+          pageMessages = page.messages;
+          scanned = page.messages.length;
+          estimatedTotal = page.resultSizeEstimate;
+          nextPageToken = page.nextPageToken;
+          if (nextPageToken) {
+            nextAccountIndex = startIdx;
+          }
+        }
+
+        // Batch-load all existing reminders for this page in ONE query instead of N round-trips.
+        const pageExternalIds = Array.from(new Set(pageMessages.map((m) => m.externalId).filter(Boolean)));
+        const existingMap = new Map<string, {
+          id: number;
+          status: string;
+          deadline_millis: number;
+          has_time: boolean;
+          is_edited: boolean;
+          source_deleted: boolean;
+          needs_review: boolean;
+          task_category: string;
+          previous_deadline_millis: number;
+        }>();
+        if (pageExternalIds.length > 0) {
+          const existingRows = (await sql`
+            SELECT id, external_id, status, deadline_millis, has_time, is_edited, source_deleted, needs_review, task_category, previous_deadline_millis
+            FROM reminders
+            WHERE user_id = ${user.id}
+              AND source_type = 'EMAIL'
+              AND source_id = ${account.email}
+              AND external_id = ANY(${pageExternalIds})
+          `) as Array<{
+            id: number;
+            external_id: string;
+            status: string;
+            deadline_millis: number;
+            has_time: boolean;
+            is_edited: boolean;
+            source_deleted: boolean;
+            needs_review: boolean;
+            task_category: string;
+            previous_deadline_millis: number;
+          }>;
+          for (const row of existingRows) {
+            existingMap.set(row.external_id, row);
+          }
+        }
+
+        for (const msg of pageMessages) {
           const senderKey = extractSenderKey(msg.sender);
           const matchedRule =
             senderRuleMap.get(senderKey) ??
             senderRuleMap.get(senderKey.split("@")[1] ?? "") ??
             null;
-          const analyzed = analyzeEmailMessage(
-            { ...msg, senderRule: matchedRule },
+          let effectiveBody = msg.body;
+          const pdfs = msg.pdfAttachments ?? [];
+          const looksLikeCircular =
+            pdfs.length > 0 &&
+            /\b(circular|notice|schedule|timetable|guidelines|attached|attachment|pdf|exam|deadline|submission)\b/i.test(
+              `${msg.subject} ${msg.body.slice(0, 400)}`
+            );
+
+          let analyzed = analyzeEmailMessage(
+            { ...msg, body: effectiveBody, senderRule: matchedRule },
             { timeZone: userTimeZone, tzOffsetMinutes: tzOffset, nowMillis: now }
           );
+
+          // In-memory PDF date extraction for circulars/notices when body lacks a clear date.
+          // Raw PDF bytes and full PDF text are never stored or logged.
+          if (looksLikeCircular && (!analyzed || analyzed.needsReview)) {
+            for (const pdf of pdfs.slice(0, 2)) {
+              const bytes = await fetchGmailAttachmentBytes(accessToken, msg.messageId, pdf.attachmentId);
+              if (!bytes) continue;
+              const pdfText = extractTextFromPdfBuffer(bytes);
+              if (pdfText.length > 10) {
+                effectiveBody = `${effectiveBody}\n${pdfText}`.slice(0, 24_000);
+              }
+            }
+            analyzed = analyzeEmailMessage(
+              { ...msg, body: effectiveBody, senderRule: matchedRule },
+              { timeZone: userTimeZone, tzOffsetMinutes: tzOffset, nowMillis: now }
+            );
+          }
+
+          // Detect same-thread cancellation replies even when no new deadline date appears.
+          if (isCancellationText(`${msg.subject} ${msg.body.slice(0, 600)}`)) {
+            await sql`
+              UPDATE reminders
+              SET is_cancelled = TRUE,
+                  deadline_changed_at = ${now},
+                  notified_main_at = 0,
+                  notified_followup_at = 0
+              WHERE user_id = ${user.id}
+                AND source_type = 'EMAIL'
+                AND source_id = ${account.email}
+                AND external_id = ${msg.externalId}
+                AND status = 'ACTIVE'
+            `;
+            continue;
+          }
+
           if (!analyzed) {
             if (repairExisting) {
               await sql`
@@ -232,41 +355,25 @@ export async function POST(request: NextRequest) {
           }
           matched++;
 
-          const existing = (await sql`
-            SELECT id, status, deadline_millis, has_time, is_edited, source_deleted, needs_review, task_category, previous_deadline_millis
-            FROM reminders
-            WHERE user_id = ${user.id}
-              AND source_type = 'EMAIL'
-              AND source_id = ${account.email}
-              AND external_id = ${analyzed.externalId}
-            LIMIT 1
-          `) as Array<{
-            id: number;
-            status: string;
-            deadline_millis: number;
-            has_time: boolean;
-            is_edited: boolean;
-            source_deleted: boolean;
-            needs_review: boolean;
-            task_category: string;
-            previous_deadline_millis: number;
-          }>;
+          const existingRow = existingMap.get(analyzed.externalId);
+          const existing = existingRow ? [existingRow] : [];
 
           if (existing.length === 0) {
+            const checklistJson = JSON.stringify(analyzed.checklist ?? []);
             const inserted = (await sql`
               INSERT INTO reminders (
                 user_id, source_type, source_id, external_id, title, task_category,
                 sender, subject, source_sentence, deadline_millis, previous_deadline_millis,
                 deadline_changed_at, has_time, custom_remind_at_millis,
                 morning_reminder_enabled, followup_check_enabled, priority, score,
-                confidence, needs_review, review_reason, is_edited, status,
+                confidence, needs_review, review_reason, is_cancelled, checklist_json, is_edited, status,
                 is_unsure, source_deleted, created_at
               ) VALUES (
                 ${user.id}, 'EMAIL', ${account.email}, ${analyzed.externalId}, ${analyzed.title}, ${analyzed.taskCategory},
                 ${analyzed.sender}, ${analyzed.subject}, ${analyzed.sourceSentence}, ${analyzed.deadlineMillis}, 0,
                 0, ${analyzed.hasTime}, 0,
                 TRUE, TRUE, ${analyzed.priority}, ${analyzed.score},
-                ${analyzed.confidence}, ${analyzed.needsReview}, ${analyzed.reviewReason}, FALSE, 'ACTIVE',
+                ${analyzed.confidence}, ${analyzed.needsReview}, ${analyzed.reviewReason}, ${analyzed.isCancelledSignal}, ${checklistJson}, FALSE, 'ACTIVE',
                 ${analyzed.isUnsure}, ${analyzed.sourceDeleted}, ${now}
               )
               ON CONFLICT (user_id, source_type, source_id, external_id) DO NOTHING
@@ -344,14 +451,33 @@ export async function POST(request: NextRequest) {
           }
         }
 
-        // Only update last_sync_millis when ALL pages for this account finish,
+        // Record real per-sync counts + duration for Insights & performance monitoring (no mail content).
+        const runDurationMs = Math.max(0, Math.round(performance.now() - startedAt));
+        if (scanned > 0) {
+          const filteredCount = Math.max(0, scanned - matched);
+          const createdTasksCount = Math.max(0, added - needsReviewCount);
+          await sql`
+            INSERT INTO sync_runs (user_id, account_email, scanned, filtered, needs_review, tasks_created, duration_ms, error_code, created_at)
+            VALUES (${user.id}, ${account.email}, ${scanned}, ${filteredCount}, ${needsReviewCount}, ${createdTasksCount}, ${runDurationMs}, '', ${now})
+          `;
+        }
+
+        // Only update last_sync_millis & history_id when ALL pages for this account finish,
         // so stopping halfway allows cleanly resuming/re-running auto-sync.
         if (!nextPageToken) {
-          await sql`
-            UPDATE google_accounts
-            SET last_sync_millis = ${now}, needs_reconnect = FALSE
-            WHERE id = ${account.id} AND user_id = ${user.id}
-          `;
+          if (pendingHistoryId) {
+            await sql`
+              UPDATE google_accounts
+              SET last_sync_millis = ${now}, history_id = ${pendingHistoryId}, needs_reconnect = FALSE
+              WHERE id = ${account.id} AND user_id = ${user.id}
+            `;
+          } else {
+            await sql`
+              UPDATE google_accounts
+              SET last_sync_millis = ${now}, needs_reconnect = FALSE
+              WHERE id = ${account.id} AND user_id = ${user.id}
+            `;
+          }
         } else {
           await sql`
             UPDATE google_accounts
@@ -361,6 +487,11 @@ export async function POST(request: NextRequest) {
         }
       } catch (err) {
         const code = classifyError(err);
+        const failDurationMs = Math.max(0, Math.round(performance.now() - startedAt));
+        await sql`
+          INSERT INTO sync_runs (user_id, account_email, scanned, filtered, needs_review, tasks_created, duration_ms, error_code, created_at)
+          VALUES (${user.id}, ${account.email}, ${scanned}, 0, 0, 0, ${failDurationMs}, ${code}, ${Date.now()})
+        `.catch(() => undefined);
         const isAuthFailure =
           code === "token_expired" ||
           code === "token_refresh_failed" ||
@@ -395,8 +526,10 @@ export async function POST(request: NextRequest) {
       needsReviewCount,
       estimatedTotal,
       nextPageToken,
+      pendingHistoryId: nextPageToken ? pendingHistoryId : null,
       nextAccountIndex,
       hasMore,
+      incremental: usedIncremental,
       failedAccounts,
       errorCode: errorCodes[0] ?? null
     });

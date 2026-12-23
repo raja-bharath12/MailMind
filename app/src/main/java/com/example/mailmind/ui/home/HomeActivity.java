@@ -145,6 +145,91 @@ public class HomeActivity extends AppCompatActivity {
         }
 
         viewModel.syncIfNeeded();
+        com.example.mailmind.work.MailSyncWorker.enqueuePeriodic(this);
+        checkForAppUpdate();
+    }
+
+    private void checkForAppUpdateManual() {
+        Snackbar.make(binding.homeRoot, "Checking for updates…", Snackbar.LENGTH_SHORT).show();
+        com.example.mailmind.update.AppUpdateChecker.checkForUpdateManual(
+                this,
+                new com.example.mailmind.update.AppUpdateChecker.ManualUpdateCallback() {
+                    @Override
+                    public void onUpdateAvailable(@NonNull com.example.mailmind.update.AppUpdateChecker.UpdateInfo info) {
+                        showUpdateDialog(info);
+                    }
+
+                    @Override
+                    public void onUpToDate(@NonNull String currentVersionName) {
+                        if (!isFinishing() && !isDestroyed()) {
+                            Snackbar.make(
+                                    binding.homeRoot,
+                                    "MailMind is up to date (v" + currentVersionName + ").",
+                                    Snackbar.LENGTH_SHORT
+                            ).show();
+                        }
+                    }
+
+                    @Override
+                    public void onError(@NonNull String message) {
+                        if (!isFinishing() && !isDestroyed()) {
+                            Snackbar.make(binding.homeRoot, message, Snackbar.LENGTH_LONG).show();
+                        }
+                    }
+                }
+        );
+    }
+
+    private void showUpdateDialog(@NonNull com.example.mailmind.update.AppUpdateChecker.UpdateInfo info) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        String message = info.releaseNotes.isEmpty()
+                ? "MailMind " + info.versionName + " is available. Download and install now?"
+                : info.releaseNotes + "\n\nDownload and install MailMind " + info.versionName + "?";
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Update available (" + info.versionName + ")")
+                .setMessage(message)
+                .setCancelable(!info.forceUpdate)
+                .setPositiveButton("Update & Install", (d, w) ->
+                        com.example.mailmind.update.AppUpdateChecker.downloadAndInstall(
+                                HomeActivity.this,
+                                info,
+                                new com.example.mailmind.update.AppUpdateChecker.InstallCallback() {
+                                    @Override
+                                    public void onStatus(@NonNull String msg) {
+                                        Snackbar.make(binding.homeRoot, msg, Snackbar.LENGTH_SHORT).show();
+                                    }
+
+                                    @Override
+                                    public void onError(@NonNull String msg) {
+                                        Snackbar.make(binding.homeRoot, msg, Snackbar.LENGTH_LONG).show();
+                                    }
+
+                                    @Override
+                                    public void onNeedsInstallPermission() {
+                                        Snackbar.make(
+                                                binding.homeRoot,
+                                                "Allow MailMind to install updates, then tap Update again.",
+                                                Snackbar.LENGTH_LONG
+                                        ).show();
+                                    }
+
+                                    @Override
+                                    public void onReadyToInstall() {
+                                        Snackbar.make(binding.homeRoot, "Opening installer…", Snackbar.LENGTH_SHORT).show();
+                                    }
+                                }
+                        )
+                );
+        if (!info.forceUpdate) {
+            builder.setNegativeButton("Later", null);
+        }
+        builder.show();
+    }
+
+    private void checkForAppUpdate() {
+        com.example.mailmind.update.AppUpdateChecker.checkForUpdateAsync(this, this::showUpdateDialog);
     }
 
     private void requestNotificationPermissionIfNeeded() {
@@ -617,6 +702,14 @@ public class HomeActivity extends AppCompatActivity {
             if (item.getItemId() == R.id.action_open_work_done) {
                 renderWorkDoneDrawer();
                 binding.drawerLayout.openDrawer(GravityCompat.END);
+                return true;
+            }
+            if (item.getItemId() == R.id.action_connections) {
+                startActivity(new Intent(this, com.example.mailmind.ui.connections.ConnectionsActivity.class));
+                return true;
+            }
+            if (item.getItemId() == R.id.action_check_updates) {
+                checkForAppUpdateManual();
                 return true;
             }
             if (item.getItemId() == R.id.action_sign_out) {

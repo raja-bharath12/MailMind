@@ -4,6 +4,7 @@ import { extractSenderKey, getCategoryGroup, shouldKeepActiveReminder } from "@/
 import { buildTokenAad, decryptToken } from "@/lib/crypto";
 import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { fetchGmailHistoryAddedMessages, refreshGoogleAccessToken } from "@/lib/gmail";
+import { isCancellationText } from "@/lib/smart_extract";
 import { buildSafePushPayload, sendFcmToUser, sendWebPushToUser } from "@/lib/push";
 import { verifyPubSubPushAuth } from "@/lib/pubsub";
 import { jsonNoStore } from "@/lib/security";
@@ -102,7 +103,26 @@ export async function POST(request: NextRequest) {
       `) as Array<{ sender_key: string; rule: string }>;
       const ruleMap = new Map(ruleRows.map((r) => [r.sender_key.toLowerCase(), r.rule]));
 
+      let hookFiltered = 0;
+      let hookReview = 0;
+      let hookCreated = 0;
+
       for (const msg of history.messages) {
+        if (isCancellationText(`${msg.subject} ${msg.body.slice(0, 600)}`)) {
+          await sql`
+            UPDATE reminders
+            SET is_cancelled = TRUE,
+                deadline_changed_at = ${now},
+                notified_main_at = 0,
+                notified_followup_at = 0
+            WHERE user_id = ${acct.user_id}
+              AND source_type = 'EMAIL'
+              AND source_id = ${acct.email}
+              AND external_id = ${msg.externalId}
+              AND status = 'ACTIVE'
+          `;
+          continue;
+        }
         const senderKey = extractSenderKey(msg.sender);
         const matchedRule = (ruleMap.get(senderKey) ?? ruleMap.get(senderKey.split("@")[1] ?? "") ?? null) as
           | "MUTE"
@@ -114,9 +134,15 @@ export async function POST(request: NextRequest) {
           { ...msg, senderRule: matchedRule },
           { timeZone: userTz, nowMillis: now }
         );
-        if (!analyzed) continue;
+        if (!analyzed) {
+          hookFiltered++;
+          continue;
+        }
         const group = getCategoryGroup(analyzed.taskCategory, analyzed.title, analyzed.subject, analyzed.sourceSentence);
-        if (!shouldKeepActiveReminder(group, analyzed.deadlineMillis, now, 0, userTz)) continue;
+        if (!shouldKeepActiveReminder(group, analyzed.deadlineMillis, now, 0, userTz)) {
+          hookFiltered++;
+          continue;
+        }
 
         const existing = (await sql`
           SELECT id, deadline_millis, is_edited, status
@@ -153,8 +179,11 @@ export async function POST(request: NextRequest) {
           `) as Array<{ id: number }>;
           if (inserted.length > 0 && !analyzed.needsReview) {
             created++;
+            hookCreated++;
             notifyReminderId = Number(inserted[0].id);
             eventType = "NEW_MAIL";
+          } else if (inserted.length > 0 && analyzed.needsReview) {
+            hookReview++;
           }
         } else if (existing[0].status === "ACTIVE" && !existing[0].is_edited) {
           const prev = Number(existing[0].deadline_millis);
@@ -193,6 +222,13 @@ export async function POST(request: NextRequest) {
             sendFcmToUser(acct.user_id, payload)
           ]);
         }
+      }
+
+      if (history.messages.length > 0) {
+        await sql`
+          INSERT INTO sync_runs (user_id, account_email, scanned, filtered, needs_review, tasks_created, created_at)
+          VALUES (${acct.user_id}, ${acct.email}, ${history.messages.length}, ${hookFiltered}, ${hookReview}, ${hookCreated}, ${now})
+        `;
       }
 
       await sql`

@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS google_accounts (
   last_sync_millis BIGINT NOT NULL DEFAULT 0,
   history_id TEXT,
   watch_expiration BIGINT NOT NULL DEFAULT 0,
+  send_enabled BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE(user_id, email)
 );
 
@@ -49,6 +50,10 @@ CREATE TABLE IF NOT EXISTS reminders (
   confidence INTEGER NOT NULL DEFAULT 80,
   needs_review BOOLEAN NOT NULL DEFAULT FALSE,
   review_reason TEXT NOT NULL DEFAULT '',
+  review_outcome TEXT NOT NULL DEFAULT '',
+  reviewed_at BIGINT NOT NULL DEFAULT 0,
+  is_cancelled BOOLEAN NOT NULL DEFAULT FALSE,
+  checklist_json TEXT NOT NULL DEFAULT '[]',
   is_edited BOOLEAN NOT NULL DEFAULT FALSE,
   status TEXT NOT NULL DEFAULT 'ACTIVE',
   completed_at_millis BIGINT NOT NULL DEFAULT 0,
@@ -62,6 +67,7 @@ CREATE TABLE IF NOT EXISTS reminders (
 
 CREATE INDEX IF NOT EXISTS idx_reminders_user_status ON reminders(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_reminders_user_deadline ON reminders(user_id, deadline_millis);
+CREATE INDEX IF NOT EXISTS idx_reminders_user_status_deadline ON reminders(user_id, status, deadline_millis);
 CREATE INDEX IF NOT EXISTS idx_reminders_user_review ON reminders(user_id, needs_review);
 
 CREATE TABLE IF NOT EXISTS notifications (
@@ -140,3 +146,18 @@ CREATE TABLE IF NOT EXISTS device_tokens (
 );
 
 CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+  id BIGSERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  account_email TEXT NOT NULL DEFAULT '',
+  scanned INTEGER NOT NULL DEFAULT 0,
+  filtered INTEGER NOT NULL DEFAULT 0,
+  needs_review INTEGER NOT NULL DEFAULT 0,
+  tasks_created INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT NOT NULL DEFAULT '',
+  created_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_runs_user_created ON sync_runs(user_id, created_at DESC);

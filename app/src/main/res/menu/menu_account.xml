@@ -8,6 +8,12 @@
         android:id="@+id/action_open_work_done"
         android:title="@string/work_done_title" />
     <item
+        android:id="@+id/action_connections"
+        android:title="@string/menu_connections" />
+    <item
+        android:id="@+id/action_check_updates"
+        android:title="Check for updates" />
+    <item
         android:id="@+id/action_sign_out"
         android:title="@string/menu_sign_out" />
 </menu>

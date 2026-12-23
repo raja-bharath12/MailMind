@@ -200,7 +200,7 @@ export function MoreSheet({
   onClose: () => void;
   onSwitchAccount: (acct: AccountInfo) => void;
   onAddAccount: () => void;
-  onNavigate: (tab: "bills" | "done" | "mail" | "notifications") => void;
+  onNavigate: (tab: "bills" | "insights" | "done" | "mail" | "notifications") => void;
   onOpenChart: () => void;
   onOpenRules: () => void;
   onSync: () => void;
@@ -223,6 +223,9 @@ export function MoreSheet({
         <div className="sheet-grid">
           <button type="button" className="btn" onClick={() => { onClose(); onNavigate("bills"); }}>
             Bills ({billsCount})
+          </button>
+          <button type="button" className="btn" onClick={() => { onClose(); onNavigate("insights"); }}>
+            Insights
           </button>
           <button type="button" className="btn" onClick={() => { onClose(); onNavigate("notifications"); }}>
             Alerts {unreadCount > 0 ? `(${unreadCount})` : ""}

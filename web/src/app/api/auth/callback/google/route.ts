@@ -21,13 +21,14 @@ import { checkRateLimit } from "@/lib/rateLimit";
 import { getClientIpHashSource, withNoStore } from "@/lib/security";
 
 const GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+const GMAIL_SEND_SCOPE = "https://www.googleapis.com/auth/gmail.send";
 const ACCOUNT_COLORS = [0x3b5bdb, 0x0ca678, 0xf08c00, 0xae3ec9, 0xe03131, 0x1098ad];
 
 interface OAuthTx {
   state: string;
   codeVerifier: string;
   nonce: string;
-  mode?: "signin" | "gmail" | "link";
+  mode?: "signin" | "gmail" | "link" | "send";
   ownerUserId?: string | null;
   exp: number;
 }
@@ -95,7 +96,8 @@ export async function GET(request: NextRequest) {
     return redirectWithAuthError(origin, "invalid_state", isHttps);
   }
 
-  const isGmailGrant = tx.mode === "gmail" || tx.mode === "link";
+  const isGmailGrant = tx.mode === "gmail" || tx.mode === "link" || tx.mode === "send";
+  const isSendGrant = tx.mode === "send";
   if (isGmailGrant) {
     const currentUser = await getServerSessionUser();
     if (!currentUser || !tx.ownerUserId || !timingSafeEqualStrings(currentUser.id, tx.ownerUserId)) {
@@ -146,6 +148,7 @@ export async function GET(request: NextRequest) {
       metric("mailmind.auth.callback", 1, { outcome: "scope_denied" });
       return redirectWithAuthError(origin, "scope_denied", isHttps);
     }
+    const sendGranted = grantedScopes.has(GMAIL_SEND_SCOPE);
 
     // Cryptographically verify RS256 ID token signature, issuer, audience, expiry, email verification, and OIDC nonce.
     const verified = await verifyGoogleIdToken(tokenData.id_token, clientId, tx.nonce);
@@ -200,20 +203,22 @@ export async function GET(request: NextRequest) {
 
     if (encryptedRefresh) {
       await sql`
-        INSERT INTO google_accounts (user_id, email, display_name, refresh_token_encrypted, color, enabled, needs_reconnect, last_sync_millis)
-        VALUES (${targetUserId}, ${verified.email}, ${verified.name}, ${encryptedRefresh}, ${nextColor}, TRUE, FALSE, 0)
+        INSERT INTO google_accounts (user_id, email, display_name, refresh_token_encrypted, color, enabled, needs_reconnect, send_enabled, last_sync_millis)
+        VALUES (${targetUserId}, ${verified.email}, ${verified.name}, ${encryptedRefresh}, ${nextColor}, TRUE, FALSE, ${sendGranted}, 0)
         ON CONFLICT (user_id, email) DO UPDATE SET
           display_name = EXCLUDED.display_name,
           refresh_token_encrypted = EXCLUDED.refresh_token_encrypted,
-          needs_reconnect = FALSE
+          needs_reconnect = FALSE,
+          send_enabled = CASE WHEN ${isSendGrant} THEN ${sendGranted} ELSE google_accounts.send_enabled END
       `;
     } else {
       await sql`
-        INSERT INTO google_accounts (user_id, email, display_name, color, enabled, needs_reconnect, last_sync_millis)
-        VALUES (${targetUserId}, ${verified.email}, ${verified.name}, ${nextColor}, TRUE, FALSE, 0)
+        INSERT INTO google_accounts (user_id, email, display_name, color, enabled, needs_reconnect, send_enabled, last_sync_millis)
+        VALUES (${targetUserId}, ${verified.email}, ${verified.name}, ${nextColor}, TRUE, FALSE, ${sendGranted}, 0)
         ON CONFLICT (user_id, email) DO UPDATE SET
           display_name = EXCLUDED.display_name,
-          needs_reconnect = FALSE
+          needs_reconnect = FALSE,
+          send_enabled = CASE WHEN ${isSendGrant} THEN ${sendGranted} ELSE google_accounts.send_enabled END
       `;
     }
 

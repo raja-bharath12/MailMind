@@ -23,6 +23,19 @@ public final class Constants {
     public static final String KEY_ACCOUNT_EMAIL = "account_email";
     public static final String KEY_ACCOUNT_DISPLAY_NAME = "account_display_name";
     public static final String KEY_LAST_SYNC_MILLIS = "last_sync_millis";
+    public static final String KEY_LAST_HISTORY_ID = "last_history_id";
+
+    // On-device sources & opt-in cloud sync preferences
+    public static final String PREFS_SOURCES = "mailmind_sources";
+    public static final String KEY_SELECTED_APPS = "selected_notification_apps";
+    public static final String KEY_CLOUD_SYNC_CONSENT = "cloud_sync_consent";
+
+    // Share-to-MailMind prefill extras for EditReminderActivity
+    public static final String EXTRA_PREFILL_TITLE = "extra_prefill_title";
+    public static final String EXTRA_PREFILL_SENDER = "extra_prefill_sender";
+    public static final String EXTRA_PREFILL_NOTE = "extra_prefill_note";
+    public static final String EXTRA_PREFILL_CATEGORY = "extra_prefill_category";
+    public static final String EXTRA_PREFILL_DEADLINE = "extra_prefill_deadline";
 
     public static final int MAX_HTTP_RETRIES = 3;
     public static final long INITIAL_BACKOFF_MS = 500L;

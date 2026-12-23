@@ -59,7 +59,10 @@ export default function ReminderRow({
           {!isDone && reminder.priority === "HIGH" && dateCol.tone !== "overdue" && (
             <span className="inline-pill high">Urgent</span>
           )}
-          {reminder.deadlineChangedAt > 0 && reminder.previousDeadlineMillis > 0 && (
+          {reminder.isCancelled && (
+            <span className="inline-pill high">Cancelled</span>
+          )}
+          {reminder.deadlineChangedAt > 0 && reminder.previousDeadlineMillis > 0 && !reminder.isCancelled && (
             <span className="inline-pill info">Date changed</span>
           )}
           {(reminder.mergedCount ?? 0) > 0 && (

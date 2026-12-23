@@ -26,6 +26,7 @@ export default function ReminderDetailPanel({
   onSnooze,
   onNotDeadline,
   onConfirmTask,
+  onMarkCorrect,
   onRemove,
   onOpenMail,
   onSaveDate,
@@ -41,6 +42,7 @@ export default function ReminderDetailPanel({
   onSnooze: (id: number) => void;
   onNotDeadline: (id: number) => void;
   onConfirmTask: (id: number) => void;
+  onMarkCorrect: (id: number) => void;
   onRemove: (id: number) => void;
   onOpenMail: (r: ReminderDTO) => void;
   onSaveDate: (id: number, deadlineMillis: number, hasTime: boolean) => Promise<void>;
@@ -104,6 +106,8 @@ export default function ReminderDetailPanel({
             <span className={`tag ${reminder.priority}`}>{reminder.priority}</span>
             <span className="tag cat">{CAT_LABELS[reminder.taskCategory] ?? "Task"}</span>
             {reminder.needsReview && <span className="tag MEDIUM">Needs review</span>}
+            {reminder.isCancelled && <span className="tag HIGH">Cancelled</span>}
+            {reminder.reviewOutcome === "CORRECT" && <span className="tag LOW">Marked correct</span>}
             {reminder.sourceDeleted && <span className="tag src">Mail deleted</span>}
           </div>
           <button type="button" className="icon-close" aria-label="Close details" onClick={onClose}>
@@ -136,7 +140,13 @@ export default function ReminderDetailPanel({
             </div>
           </div>
 
-          {reminder.deadlineChangedAt > 0 && reminder.previousDeadlineMillis > 0 && (
+          {reminder.isCancelled && (
+            <div className="detail-callout warn">
+              <strong>Cancelled:</strong> A follow-up mail in this thread indicates this task or event may be cancelled. Verify in Gmail or remove it.
+            </div>
+          )}
+
+          {reminder.deadlineChangedAt > 0 && reminder.previousDeadlineMillis > 0 && !reminder.isCancelled && (
             <div className="detail-callout">
               <strong>Date changed:</strong> Moved from {fmtShortDate(reminder.previousDeadlineMillis, timeZone)} to{" "}
               {fmtDateOrDateTime(reminder.deadlineMillis, reminder.hasTime, timeZone)}.
@@ -163,6 +173,23 @@ export default function ReminderDetailPanel({
                 )}
                 &rdquo;
               </p>
+            </div>
+          )}
+
+          {reminder.checklist && reminder.checklist.length > 0 && (
+            <div className="detail-quote-wrap">
+              <div className="detail-k">Action checklist</div>
+              <ul className="checklist-box">
+                {reminder.checklist.map((item, idx) => (
+                  <li key={idx}>
+                    {item.url ? (
+                      <a href={item.url} target="_blank" rel="noopener noreferrer">{item.label}</a>
+                    ) : (
+                      <span>{item.label}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 
@@ -251,6 +278,15 @@ export default function ReminderDetailPanel({
           </div>
 
           <div className="detail-secondary-actions">
+            {reminder.reviewOutcome !== "CORRECT" && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => onMarkCorrect(reminder.id)}
+              >
+                Correct
+              </button>
+            )}
             {!reminder.needsReview && reminder.status !== "DONE" && (
               <button
                 type="button"

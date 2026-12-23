@@ -1,6 +1,7 @@
 package com.example.mailmind.source;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.example.mailmind.data.gmail.GmailClient;
 import com.example.mailmind.data.gmail.GmailModels;
@@ -9,8 +10,23 @@ import com.example.mailmind.util.Constants;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 public class GmailSource implements Source {
+
+    public static final class FetchResult {
+        @NonNull
+        public final List<RawMessage> messages;
+        @Nullable
+        public final String nextHistoryId;
+        public final boolean usedHistoryApi;
+
+        public FetchResult(@NonNull List<RawMessage> messages, @Nullable String nextHistoryId, boolean usedHistoryApi) {
+            this.messages = messages;
+            this.nextHistoryId = nextHistoryId;
+            this.usedHistoryApi = usedHistoryApi;
+        }
+    }
 
     @FunctionalInterface
     public interface AccessTokenProvider {
@@ -66,28 +82,87 @@ public class GmailSource implements Source {
     @Override
     @NonNull
     public List<RawMessage> fetchRecent(long sinceMillis) {
+        return fetchIncremental(sinceMillis, null).messages;
+    }
+
+    /**
+     * Fast-path incremental sync via Gmail History API when a saved historyId exists.
+     * Falls back to metadata-first query scan when historyId is missing or expired (HTTP 404).
+     * Never downloads full message bodies for obvious promotions/newsletters without career/exam words.
+     */
+    @NonNull
+    public FetchResult fetchIncremental(long sinceMillis, @Nullable String savedHistoryId) {
         String accessToken = tokenProvider.getAccessToken();
+
+        if (savedHistoryId != null && !savedHistoryId.trim().isEmpty()) {
+            GmailClient.HistorySyncResult hist = gmailClient.listHistoryAddedIds(accessToken, savedHistoryId.trim());
+            if (!hist.expired) {
+                List<RawMessage> addedMessages = fetchSmartMessages(accessToken, hist.addedMessageIds);
+                return new FetchResult(addedMessages, hist.latestHistoryId, true);
+            }
+        }
+
+        // Capture current profile historyId before scanning so no concurrent mail is missed.
+        String freshHistoryId = gmailClient.getProfileHistoryId(accessToken);
         String query = buildQuery(sinceMillis);
         List<GmailModels.MessageRef> refs = gmailClient.listMessageIds(accessToken, query, maxResults);
-        List<RawMessage> messages = new ArrayList<>(refs.size());
-
+        List<String> ids = new ArrayList<>(refs.size());
         for (GmailModels.MessageRef ref : refs) {
-            if (ref == null || ref.id == null || ref.id.isEmpty()) {
+            if (ref != null && ref.id != null && !ref.id.isEmpty()) {
+                ids.add(ref.id);
+            }
+        }
+        List<RawMessage> messages = fetchSmartMessages(accessToken, ids);
+        return new FetchResult(messages, freshHistoryId, false);
+    }
+
+    @NonNull
+    private List<RawMessage> fetchSmartMessages(@NonNull String accessToken, @NonNull List<String> ids) {
+        List<RawMessage> messages = new ArrayList<>(ids.size());
+        for (String id : ids) {
+            if (!fetchFullBody) {
+                GmailModels.MessageResponse meta = gmailClient.getMessageMetadata(accessToken, id);
+                messages.add(MessageParser.parseMetadataToRawMessage(meta, sourceId));
                 continue;
             }
-            if (fetchFullBody) {
-                GmailModels.MessageResponse full = gmailClient.getMessageFull(accessToken, ref.id);
-                messages.add(MessageParser.parseFullToRawMessage(full, sourceId));
-            } else {
-                GmailModels.MessageResponse metadata = gmailClient.getMessageMetadata(accessToken, ref.id);
-                messages.add(MessageParser.parseMetadataToRawMessage(metadata, sourceId));
+            // Metadata-first check: skip downloading full body for obvious bulk promos/social digests.
+            GmailModels.MessageResponse meta = gmailClient.getMessageMetadata(accessToken, id);
+            if (shouldSkipFullBodyDownload(meta)) {
+                continue;
             }
+            GmailModels.MessageResponse full = gmailClient.getMessageFull(accessToken, id);
+            messages.add(MessageParser.parseFullToRawMessage(full, sourceId));
         }
         return messages;
     }
 
+    private static boolean shouldSkipFullBodyDownload(@NonNull GmailModels.MessageResponse meta) {
+        boolean promoOrSocial = MessageParser.hasLabel(meta.labelIds, "CATEGORY_PROMOTIONS")
+                || MessageParser.hasLabel(meta.labelIds, "CATEGORY_SOCIAL");
+        boolean isBulk = false;
+        String subject = "";
+        if (meta.payload != null && meta.payload.headers != null) {
+            for (GmailModels.Header h : meta.payload.headers) {
+                if (h == null || h.name == null || h.value == null) continue;
+                if ("List-Unsubscribe".equalsIgnoreCase(h.name)) isBulk = true;
+                else if ("Auto-Submitted".equalsIgnoreCase(h.name) && !"no".equalsIgnoreCase(h.value.trim())) isBulk = true;
+                else if ("Subject".equalsIgnoreCase(h.name)) subject = h.value;
+            }
+        }
+        if (!promoOrSocial && !isBulk) {
+            return false;
+        }
+        // Keep bulk mails that look like personal receipts, bookings, exams, interviews, or applications.
+        String lower = subject.toLowerCase(Locale.ROOT);
+        return !(lower.contains("receipt") || lower.contains("invoice") || lower.contains("bill")
+                || lower.contains("ticket") || lower.contains("pnr") || lower.contains("booking")
+                || lower.contains("exam") || lower.contains("assessment") || lower.contains("interview")
+                || lower.contains("assignment") || lower.contains("deadline") || lower.contains("application")
+                || lower.contains("security") || lower.contains("alert") || lower.contains("payment"));
+    }
+
     @NonNull
-    private String buildQuery(long sinceMillis) {
+    public String buildQuery(long sinceMillis) {
         if (sinceMillis <= 0L) {
             return baseQuery;
         }

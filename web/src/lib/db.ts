@@ -49,15 +49,21 @@ export async function ensureSchemaUpgrades(): Promise<void> {
       await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_consent BOOLEAN NOT NULL DEFAULT FALSE`;
       await sql`ALTER TABLE google_accounts ADD COLUMN IF NOT EXISTS history_id TEXT`;
       await sql`ALTER TABLE google_accounts ADD COLUMN IF NOT EXISTS watch_expiration BIGINT NOT NULL DEFAULT 0`;
+      await sql`ALTER TABLE google_accounts ADD COLUMN IF NOT EXISTS send_enabled BOOLEAN NOT NULL DEFAULT FALSE`;
       await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS has_time BOOLEAN NOT NULL DEFAULT TRUE`;
       await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS previous_deadline_millis BIGINT NOT NULL DEFAULT 0`;
       await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS deadline_changed_at BIGINT NOT NULL DEFAULT 0`;
       await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS confidence INTEGER NOT NULL DEFAULT 80`;
       await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS needs_review BOOLEAN NOT NULL DEFAULT FALSE`;
       await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS review_reason TEXT NOT NULL DEFAULT ''`;
+      await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS review_outcome TEXT NOT NULL DEFAULT ''`;
+      await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS reviewed_at BIGINT NOT NULL DEFAULT 0`;
+      await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS is_cancelled BOOLEAN NOT NULL DEFAULT FALSE`;
+      await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS checklist_json TEXT NOT NULL DEFAULT '[]'`;
       await sql`ALTER TABLE reminders ADD COLUMN IF NOT EXISTS is_edited BOOLEAN NOT NULL DEFAULT FALSE`;
       await sql`ALTER TABLE sender_rules ADD COLUMN IF NOT EXISTS reject_count INTEGER NOT NULL DEFAULT 0`;
       await sql`CREATE INDEX IF NOT EXISTS idx_reminders_user_review ON reminders(user_id, needs_review)`;
+      await sql`CREATE INDEX IF NOT EXISTS idx_reminders_user_status_deadline ON reminders(user_id, status, deadline_millis)`;
 
       await sql`
         CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -113,6 +119,24 @@ export async function ensureSchemaUpgrades(): Promise<void> {
         )
       `;
       await sql`CREATE INDEX IF NOT EXISTS idx_device_tokens_user ON device_tokens(user_id)`;
+
+      await sql`
+        CREATE TABLE IF NOT EXISTS sync_runs (
+          id BIGSERIAL PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          account_email TEXT NOT NULL DEFAULT '',
+          scanned INTEGER NOT NULL DEFAULT 0,
+          filtered INTEGER NOT NULL DEFAULT 0,
+          needs_review INTEGER NOT NULL DEFAULT 0,
+          tasks_created INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          error_code TEXT NOT NULL DEFAULT '',
+          created_at BIGINT NOT NULL
+        )
+      `;
+      await sql`ALTER TABLE sync_runs ADD COLUMN IF NOT EXISTS duration_ms INTEGER NOT NULL DEFAULT 0`;
+      await sql`ALTER TABLE sync_runs ADD COLUMN IF NOT EXISTS error_code TEXT NOT NULL DEFAULT ''`;
+      await sql`CREATE INDEX IF NOT EXISTS idx_sync_runs_user_created ON sync_runs(user_id, created_at DESC)`;
     })().catch((err) => {
       schemaUpgraded = null;
       throw err;

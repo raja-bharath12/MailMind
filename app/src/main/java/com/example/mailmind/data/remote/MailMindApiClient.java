@@ -156,4 +156,49 @@ public class MailMindApiClient {
             return false;
         }
     }
+
+    public boolean createRemoteReminder(
+            @NonNull String googleIdToken,
+            @NonNull String sourceType,
+            @NonNull String sourceId,
+            @NonNull String externalId,
+            @NonNull String title,
+            @NonNull String taskCategory,
+            @NonNull String sender,
+            @NonNull String sourceSentence,
+            long deadlineMillis,
+            boolean hasTime,
+            @NonNull String priority
+    ) {
+        if (!isConfigured() || googleIdToken.isEmpty() || title.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject body = new JSONObject();
+            body.put("sourceType", sourceType);
+            body.put("sourceId", sourceId);
+            body.put("externalId", externalId);
+            body.put("title", title.trim());
+            body.put("taskCategory", taskCategory);
+            body.put("sender", sender.trim());
+            body.put("sourceSentence", sourceSentence.trim());
+            body.put("deadlineMillis", deadlineMillis);
+            body.put("hasTime", hasTime);
+            body.put("priority", priority);
+            body.put("morningReminderEnabled", true);
+            body.put("followupCheckEnabled", true);
+
+            Request request = new Request.Builder()
+                    .url(baseUrl + "/api/reminders")
+                    .header("Authorization", "Bearer " + googleIdToken)
+                    .post(RequestBody.create(body.toString(), JSON))
+                    .build();
+            try (Response response = client.newCall(request).execute()) {
+                return response.isSuccessful();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Remote reminder create failed: " + e.getClass().getSimpleName());
+            return false;
+        }
+    }
 }

@@ -4,7 +4,7 @@ import { createPkceChallenge, encryptOAuthTransaction, randomBase64Url } from "@
 import { checkRateLimit } from "@/lib/rateLimit";
 import { getClientIpHashSource, withNoStore } from "@/lib/security";
 
-type AuthMode = "signin" | "gmail" | "link";
+type AuthMode = "signin" | "gmail" | "link" | "send";
 
 export async function GET(request: NextRequest) {
   const origin = getAppOrigin(request);
@@ -24,7 +24,11 @@ export async function GET(request: NextRequest) {
   }
 
   const rawMode = request.nextUrl.searchParams.get("mode");
-  const modeParam: AuthMode = rawMode === "link" ? "link" : rawMode === "gmail" ? "gmail" : "signin";
+  const modeParam: AuthMode =
+    rawMode === "link" ? "link"
+      : rawMode === "gmail" ? "gmail"
+        : rawMode === "send" ? "send"
+          : "signin";
   const loginHint = (request.nextUrl.searchParams.get("hint") ?? "").trim().slice(0, 120);
 
   // Ensure the OAuth state cookie is set on the exact canonical host that Google redirects back to.
@@ -38,7 +42,7 @@ export async function GET(request: NextRequest) {
   }
 
   let ownerUserId: string | null = null;
-  if (modeParam === "link" || modeParam === "gmail") {
+  if (modeParam === "link" || modeParam === "gmail" || modeParam === "send") {
     const currentUser = await getServerSessionUser();
     if (!currentUser) {
       return withNoStore(NextResponse.redirect(`${origin}/?authError=invalid_state`));
@@ -67,10 +71,12 @@ export async function GET(request: NextRequest) {
   // Incremental OAuth:
   // - mode=signin requests basic identity only (no scary Gmail warning on initial sign-in).
   // - mode=gmail / mode=link requests read-only Gmail access only after the user checks the in-app consent box.
-  const requestsGmail = modeParam === "gmail" || modeParam === "link";
-  const scope = requestsGmail
-    ? "openid email profile https://www.googleapis.com/auth/gmail.readonly"
-    : "openid email profile";
+  const requestsGmail = modeParam === "gmail" || modeParam === "link" || modeParam === "send";
+  const scope = modeParam === "send"
+    ? "openid email profile https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
+    : requestsGmail
+      ? "openid email profile https://www.googleapis.com/auth/gmail.readonly"
+      : "openid email profile";
 
   const params = new URLSearchParams({
     client_id: clientId,

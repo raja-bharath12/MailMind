@@ -50,8 +50,8 @@ android {
         applicationId 'com.example.mailmind'
         minSdk 26
         targetSdk 36
-        versionCode 1
-        versionName '1.0.0'
+        versionCode 2
+        versionName '2.0.0'
 
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', "\"${escapedWebClientId}\""
@@ -132,6 +132,9 @@ dependencies {
     // Room local SQLite database
     implementation 'androidx.room:room-runtime:2.8.5'
     annotationProcessor 'androidx.room:room-compiler:2.8.5'
+
+    // Background periodic Gmail sync even when app is closed / screen is off
+    implementation 'androidx.work:work-runtime:2.10.1'
 
     // Natty natural-language date parser
     implementation 'com.joestelmach:natty:0.13'

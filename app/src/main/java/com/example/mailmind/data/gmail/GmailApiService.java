@@ -32,4 +32,17 @@ public interface GmailApiService {
             @Path("id") String messageId,
             @Query("format") String format
     );
+
+    @GET("gmail/v1/users/me/profile")
+    Call<GmailModels.ProfileResponse> getProfile(
+            @Header("Authorization") String authorization
+    );
+
+    @GET("gmail/v1/users/me/history")
+    Call<GmailModels.HistoryListResponse> listHistory(
+            @Header("Authorization") String authorization,
+            @Query("startHistoryId") String startHistoryId,
+            @Query("historyTypes") String historyTypes,
+            @Query("pageToken") String pageToken
+    );
 }
