@@ -71,6 +71,11 @@ public class DetailActivity extends AppCompatActivity {
                 Snackbar.make(binding.detailRoot, R.string.error_open_mail, Snackbar.LENGTH_SHORT).show();
             }
         });
+        binding.replyButton.setOnClickListener(v -> {
+            if (!GmailLinkHelper.replyToMail(this, currentItem)) {
+                Snackbar.make(binding.detailRoot, R.string.error_reply_mail, Snackbar.LENGTH_SHORT).show();
+            }
+        });
         binding.editButton.setOnClickListener(v -> {
             Intent intent = new Intent(this, EditReminderActivity.class)
                     .putExtra(Constants.EXTRA_REMINDER_ID, reminderId);
@@ -100,9 +105,11 @@ public class DetailActivity extends AppCompatActivity {
         if (item == null) {
             binding.titleText.setText(R.string.detail_not_found);
             binding.goToMailButton.setVisibility(View.GONE);
+            binding.replyButton.setVisibility(View.GONE);
             return;
         }
         binding.goToMailButton.setVisibility(GmailLinkHelper.canOpenInMail(item) ? View.VISIBLE : View.GONE);
+        binding.replyButton.setVisibility(GmailLinkHelper.canReply(item) ? View.VISIBLE : View.GONE);
         long now = System.currentTimeMillis();
         binding.titleText.setText(item.title);
         binding.deadlineText.setText(

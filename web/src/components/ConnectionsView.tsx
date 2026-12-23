@@ -106,7 +106,7 @@ export default function ConnectionsView({
                 className="btn btn-sm"
                 style={{ minHeight: 44 }}
                 href={androidDownloadUrl}
-                target="_blank"
+                download={`MailMind-${androidVersionName || "latest"}.apk`}
                 rel="noopener noreferrer"
               >
                 Download APK{androidVersionName ? ` (${androidVersionName})` : ""}

@@ -353,6 +353,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         open: true,
         loading: true,
         error: null,
+        accountEmail: sourceId.trim(),
+        threadId: null,
+        rfc822MessageId: null,
         subject: fallbackTitle || "Loading email…",
         sender: sourceId,
         to: "",
@@ -371,8 +374,11 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         );
         const data = (await res.json()) as {
           ok?: boolean;
+          accountEmail?: string;
           errorCode?: string;
           mail?: {
+            threadId?: string;
+            rfc822MessageId?: string;
             subject: string;
             sender: string;
             to: string;
@@ -389,6 +395,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
             open: true,
             loading: false,
             error: null,
+            accountEmail: data.accountEmail || sourceId.trim(),
+            threadId: data.mail.threadId ?? null,
+            rfc822MessageId: data.mail.rfc822MessageId ?? null,
             subject: data.mail.subject,
             sender: data.mail.sender,
             to: data.mail.to,
@@ -1317,6 +1326,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
 
   const mailAccountForViewer = mailDetail
     ? accounts.find((a) => {
+        if (mailDetail.accountEmail) {
+          return a.email.toLowerCase() === mailDetail.accountEmail.toLowerCase();
+        }
         const matchReminder = mailDetail.reminderId ? reminders.find((r) => r.id === mailDetail.reminderId) : null;
         return matchReminder
           ? a.email.toLowerCase() === matchReminder.sourceId.toLowerCase()

@@ -39,6 +39,9 @@ export interface MailDetailState {
   open: boolean;
   loading: boolean;
   error: string | null;
+  accountEmail?: string;
+  threadId?: string | null;
+  rfc822MessageId?: string | null;
   subject: string;
   sender: string;
   to: string;
