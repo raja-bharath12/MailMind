@@ -304,7 +304,13 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           const seen = new Set(prev.map((x) => x.id));
           return [...data.triggered.filter((x) => !seen.has(x.id)), ...prev];
         });
-        if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+        let browserNotifsAllowed = true;
+        try {
+          browserNotifsAllowed = window.localStorage.getItem("mailmind_notifications_enabled") !== "0";
+        } catch {
+          browserNotifsAllowed = true;
+        }
+        if (browserNotifsAllowed && typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
           for (const n of data.triggered) {
             const titleText = `MailMind · ${n.title}`;
             const opts = { body: n.message, tag: `mailmind-${n.id}`, data: { reminderId: n.reminderId } };

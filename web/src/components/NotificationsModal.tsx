@@ -42,16 +42,25 @@ export default function NotificationsModal({
   const [webPushConfigured, setWebPushConfigured] = useState<boolean>(false);
   const [permState, setPermState] = useState<string>("default");
   const [activeSub, setActiveSub] = useState<boolean>(false);
+  const [localEnabled, setLocalEnabled] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<string>("");
+
+  const isEnabled = activeSub || (permState === "granted" && localEnabled);
 
   useEffect(() => {
     if (!open) return;
     setFeedback("");
+    let perm = "unsupported";
     if (typeof window !== "undefined" && "Notification" in window) {
-      setPermState(Notification.permission);
-    } else {
-      setPermState("unsupported");
+      perm = Notification.permission;
+    }
+    setPermState(perm);
+    try {
+      const saved = window.localStorage.getItem("mailmind_notifications_enabled");
+      setLocalEnabled(saved === "1" || (saved === null && perm === "granted"));
+    } catch {
+      setLocalEnabled(perm === "granted");
     }
     void getActivePushEndpoint().then((ep) => setActiveSub(Boolean(ep)));
     void fetch("/api/push/prefs", { cache: "no-store" })
@@ -83,9 +92,13 @@ export default function NotificationsModal({
       const permission = await Notification.requestPermission();
       setPermState(permission);
       if (permission !== "granted") {
+        setLocalEnabled(false);
+        try { window.localStorage.setItem("mailmind_notifications_enabled", "0"); } catch { /* ignore */ }
         setFeedback("Permission was denied. Open your browser site settings and allow Notifications for MailMind.");
         return;
       }
+      setLocalEnabled(true);
+      try { window.localStorage.setItem("mailmind_notifications_enabled", "1"); } catch { /* ignore */ }
       if (!webPushConfigured || !vapidPublicKey) {
         setFeedback("Notifications enabled.");
         return;
@@ -108,9 +121,11 @@ export default function NotificationsModal({
       });
       if (res.ok) {
         setActiveSub(true);
-        setFeedback("Notifications turned on.");
+        setLocalEnabled(true);
+        try { window.localStorage.setItem("mailmind_notifications_enabled", "1"); } catch { /* ignore */ }
+        setFeedback("Notifications enabled.");
       } else {
-        setFeedback("Could not register your device right now. Please try again.");
+        setFeedback("Notifications enabled for this tab. Background push could not register yet.");
       }
     } catch {
       setFeedback("Could not enable push notifications right now.");
@@ -133,7 +148,9 @@ export default function NotificationsModal({
         body: JSON.stringify({ endpoint })
       });
       setActiveSub(false);
-      setFeedback("Notifications turned off for this device.");
+      setLocalEnabled(false);
+      try { window.localStorage.setItem("mailmind_notifications_enabled", "0"); } catch { /* ignore */ }
+      setFeedback("Notifications disabled for this device.");
     } finally {
       setBusy(false);
     }
@@ -143,13 +160,27 @@ export default function NotificationsModal({
     setBusy(true);
     setFeedback("");
     try {
-      const res = await fetch("/api/push/test", { method: "POST" });
-      const data = (await res.json()) as { ok?: boolean; error?: string; sent?: number };
-      if (res.ok && data.ok) {
-        setFeedback("Test notification sent! Check your notification tray.");
-      } else {
-        setFeedback(data.error || "Could not send a test notification.");
+      if (activeSub && webPushConfigured) {
+        const res = await fetch("/api/push/test", { method: "POST" });
+        const data = (await res.json()) as { ok?: boolean; error?: string; sent?: number };
+        if (res.ok && data.ok) {
+          setFeedback("Test notification sent! Check your notification tray.");
+          return;
+        }
       }
+      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+        const title = "MailMind test notification";
+        const opts = { body: "Notifications are enabled on this device.", tag: "mailmind-test" };
+        if ("serviceWorker" in navigator) {
+          const reg = await navigator.serviceWorker.ready;
+          await reg.showNotification(title, opts);
+        } else {
+          new Notification(title, opts);
+        }
+        setFeedback("Test notification sent!");
+        return;
+      }
+      setFeedback("Could not send a test notification.");
     } catch {
       setFeedback("Could not send a test notification.");
     } finally {
@@ -188,31 +219,31 @@ export default function NotificationsModal({
             <strong>
               {permState === "denied"
                 ? "Notifications blocked"
-                : activeSub
+                : isEnabled
                   ? "Notifications are on"
                   : "Notifications are off"}
             </strong>
             <p>
               {permState === "denied"
                 ? "Allow notifications for MailMind in your browser settings."
-                : activeSub
+                : isEnabled
                   ? "You will get alerts for upcoming deadlines."
                   : "Turn on alerts so you don't miss deadlines."}
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
-            {!activeSub && permState !== "denied" && (
+            {!isEnabled && permState !== "denied" && (
               <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void enablePush()}>
                 Enable
               </button>
             )}
-            {activeSub && (
+            {isEnabled && (
               <>
                 <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void sendTestPush()}>
                   Test
                 </button>
                 <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void disablePush()}>
-                  Turn off
+                  Disable
                 </button>
               </>
             )}
