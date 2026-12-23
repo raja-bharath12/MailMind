@@ -9,7 +9,7 @@ import { jsonNoStore } from "@/lib/security";
 export const runtime = "nodejs";
 
 const DEFAULT_RELEASES_REPO = "raja-bharath12/MailMind";
-const CACHE_TTL_MS = 5 * 60_000;
+const CACHE_TTL_MS = 60_000;
 
 let cachedRelease: { fetchedAt: number; data: ParsedAndroidRelease | null } | null = null;
 
@@ -31,7 +31,7 @@ async function fetchLatestGitHubRelease(): Promise<ParsedAndroidRelease | null> 
         "User-Agent": "MailMind-UpdateChecker"
       },
       signal: AbortSignal.timeout(5_000),
-      next: { revalidate: 300 }
+      cache: "no-store"
     });
     if (!res.ok) {
       cachedRelease = { fetchedAt: now, data: null };
