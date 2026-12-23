@@ -36,7 +36,7 @@ export async function PATCH(
   }
 
   let body: {
-    action?: "done" | "reopen" | "snooze_1h" | "edit" | "confirm_task" | "not_deadline";
+    action?: "done" | "reopen" | "snooze_1h" | "edit" | "confirm_task" | "not_deadline" | "not_important";
     title?: string;
     deadlineMillis?: number;
     hasTime?: boolean;
@@ -73,7 +73,7 @@ export async function PATCH(
     return jsonNoStore({ ok: true });
   }
 
-  if (body.action === "not_deadline") {
+  if (body.action === "not_deadline" || body.action === "not_important") {
     const existing = (await sql`
       SELECT sender FROM reminders WHERE id = ${reminderId} AND user_id = ${user.id} LIMIT 1
     `) as Array<{ sender?: string }>;

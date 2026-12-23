@@ -207,7 +207,7 @@ export default function ReminderDetailPanel({
                   This is a task
                 </button>
                 <button type="button" className="btn" onClick={() => { onNotDeadline(reminder.id); onClose(); }}>
-                  Not a deadline
+                  Not important
                 </button>
               </>
             ) : reminder.status === "DONE" ? (
@@ -257,7 +257,7 @@ export default function ReminderDetailPanel({
                 className="btn btn-sm"
                 onClick={() => { onNotDeadline(reminder.id); onClose(); }}
               >
-                Not a deadline
+                Not important
               </button>
             )}
             {reminder.sender && reminder.sourceType === "EMAIL" && (

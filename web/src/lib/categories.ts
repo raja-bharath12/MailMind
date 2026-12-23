@@ -23,13 +23,22 @@ const CURRENCY_AMOUNT_PATTERN =
   /(?:₹|rs\.?\s*|inr\s*|\$|usd\s*)\s?\d[\d,]*(?:\.\d{1,2})?/i;
 
 const DELIVERY_PATTERN =
-  /\b(out for delivery|arriving today|arriving tomorrow|expected delivery|order arriving|delivery scheduled|shipment|dispatched|tracking number|ekart|bluedart|delhivery|dtdc)\b/i;
+  /\b(out for delivery|arriving today|arriving tomorrow|expected delivery|order arriving|delivery scheduled|order shipped|order dispatched|your order|package arriving|parcel arriving|tracking number|tracking id|ekart|bluedart|delhivery|dtdc)\b/i;
 
 const BUS_BOOKING_PATTERN =
   /\b(bus booking|bus ticket|redbus|abhibus|ksrtc|tnstc|apsrtc|boarding point|departure|pnr|e-?ticket|ticket confirmed|seat no|boarding time|flight confirmed|train ticket|check-?in opens)\b/i;
 
 const WORK_PATTERN =
-  /\b(job|intern|internship|hiring|work|project|client|office|task|deadline|submit|submission|report|college|placement|exam|assessment|quiz|assignment|hackathon|offer letter|shortlisted|hr round|coding test|online test|interview|meeting|workshop|viva|lab record|midterm|final exam|register|registration|apply|application)\b/i;
+  /\b(job|intern|internship|hiring|work|project|client|office|task|deadline|submit|submission|report|college|placement|exam|assessment|quiz|assignment|hackathon|offer letter|shortlisted|hr round|coding test|online test|interview|meeting|workshop|viva|lab record|midterm|final exam|register|registration|apply|application|scholarship|fellowship|admission|counseling|standup|sprint|semester|coursework|nptel|coursera)\b/i;
+
+const STUDY_PATTERN =
+  /\b(assignment|lab|lab record|record|exam|midterm|final exam|quiz|test|viva|hall ticket|admit card|assessment|coding test|online test|hackathon|ideathon|datathon|ctf|coursework|semester|faculty|professor|college|university|campus|student|nptel|coursera|mooc|workshop|seminar|thesis|dissertation|submission|submit|project report|homework|syllabus)\b/i;
+
+const WORK_FOCUS_PATTERN =
+  /\b(interview|hr round|screening|technical round|placement|intern|internship|hiring|job|shortlisted|offer letter|recruiter|careers|client|office|meeting|standup|project review|sprint|deliverable|manager|team sync|unstop|linkedin jobs|naukri)\b/i;
+
+const APPLICATION_PATTERN =
+  /\b(apply|application|register|registration|enroll|enrollment|admission|counseling|scholarship|fellowship|grant|form|portal|nomination|passport|visa|aadhaar|pan card|kyc|verification|last date to apply|applications? close|registration closes|submit form)\b/i;
 
 export function isSecurityAlertText(taskCategory: string, title: string, subject = "", sourceSentence = ""): boolean {
   if (taskCategory.toUpperCase() === "SECURITY") return true;
@@ -59,7 +68,7 @@ export function isBusBookingAlertText(title: string, subject = "", sourceSentenc
   return BUS_BOOKING_PATTERN.test(`${title} ${subject} ${sourceSentence}`);
 }
 
-// Day-before advance notice applies strictly to confirmed bills, deliveries, and bus/travel bookings.
+// Day-before advance notice applies strictly to confirmed bills, real deliveries, and bus/travel bookings.
 export function isDayBeforeAlertCandidate(
   taskCategory: string,
   title: string,
@@ -71,7 +80,19 @@ export function isDayBeforeAlertCandidate(
   if (isBusBookingAlertText(title, subject, sourceSentence)) return true;
   if (isDeliveryAlertText(title, subject, sourceSentence)) return true;
   if (isStrictBillText(title, subject, sourceSentence)) return true;
-  return cat === "PAYMENT" && !/\b(intern|internship|job|hiring|placement|contest|discount|sale|offer)\b/i.test(`${title} ${subject}`);
+  return false;
+}
+
+export function isWorkStudyOrAppText(
+  taskCategory: string,
+  title: string,
+  subject = "",
+  sourceSentence = ""
+): boolean {
+  const cat = taskCategory.toUpperCase();
+  if (cat === "ASSESSMENT" || cat === "INTERVIEW" || cat === "MEETING") return true;
+  const text = `${title} ${subject} ${sourceSentence}`;
+  return STUDY_PATTERN.test(text) || WORK_FOCUS_PATTERN.test(text) || APPLICATION_PATTERN.test(text);
 }
 
 export function getBillingSubLabel(
@@ -112,6 +133,15 @@ export function matchesStudentTag(
   const text = `${item.title} ${item.subject} ${item.sourceSentence}`.toLowerCase();
   if (tag === "BILLS") {
     return getCategoryGroup(item.taskCategory, item.title, item.subject, item.sourceSentence) === "billing";
+  }
+  if (tag === "WORK") {
+    return item.taskCategory === "INTERVIEW" || item.taskCategory === "MEETING" || WORK_FOCUS_PATTERN.test(text);
+  }
+  if (tag === "STUDY") {
+    return item.taskCategory === "ASSESSMENT" || STUDY_PATTERN.test(text);
+  }
+  if (tag === "APPLICATIONS") {
+    return APPLICATION_PATTERN.test(text);
   }
   if (tag === "ASSIGNMENTS") {
     return /\b(assignment|lab|lab record|record|submission|submit|project report|homework|coursework)\b/.test(text);

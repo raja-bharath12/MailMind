@@ -12,6 +12,7 @@ export default function ReminderRow({
   highlighted,
   onSelect,
   onDone,
+  onNotImportant,
   onReopen
 }: {
   reminder: ReminderDTO & { mergedCount?: number };
@@ -21,6 +22,7 @@ export default function ReminderRow({
   highlighted?: boolean;
   onSelect: (r: ReminderDTO) => void;
   onDone: (id: number) => void;
+  onNotImportant?: (id: number) => void;
   onReopen?: (id: number) => void;
 }) {
   const isDone = reminder.status === "DONE";
@@ -74,9 +76,21 @@ export default function ReminderRow({
             </button>
           )
         ) : (
-          <button type="button" className="btn btn-row" onClick={() => onDone(reminder.id)}>
-            Done
-          </button>
+          <>
+            {onNotImportant && (
+              <button
+                type="button"
+                className="btn btn-row-ghost"
+                aria-label={`Mark ${reminder.title} as not important`}
+                onClick={() => onNotImportant(reminder.id)}
+              >
+                Not important
+              </button>
+            )}
+            <button type="button" className="btn btn-row" onClick={() => onDone(reminder.id)}>
+              Done
+            </button>
+          </>
         )}
       </div>
     </div>

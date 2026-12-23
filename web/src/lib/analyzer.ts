@@ -3,7 +3,8 @@ import {
   isBusBookingAlertText,
   isDeliveryAlertText,
   isSecurityAlertText,
-  isStrictBillText
+  isStrictBillText,
+  isWorkStudyOrAppText
 } from "./categories";
 import {
   addDaysToYmd,
@@ -24,7 +25,7 @@ const FUTURE_INTENT_PATTERN =
   /\b(next\s+year|upcoming|will\s+be\s+held|scheduled|renew|expires?|register|apply|submit|last\s+date|deadline|due\s+(?:by|on|date)|extended|postponed|rescheduled)\b/i;
 
 const NEWSLETTER_DIGEST_PATTERN =
-  /\b(newsletter|weekly\s+digest|daily\s+digest|monthly\s+digest|\bdigest\b|roundup|edition\s*#?\d+|issue\s*#?\d+|curated|this\s+week\s+in|top\s+stories|top\s+questions|recommended\s+for\s+you|what\s+we(?:'|’)re\s+reading|blog\s+post|changelog|release\s+notes|product\s+update|introducing\b|new\s+feature|2\.0\s+is\s+here|webinar\s+replay|read\s+more|view\s+in\s+browser|quora\s+digest|medium\s+daily|substack)\b/i;
+  /\b(newsletter|weekly\s+digest|daily\s+digest|monthly\s+digest|\bdigest\b|roundup|edition\s*#?\d+|issue\s*#?\d+|curated|this\s+week\s+in|this\s+month\s+in|weekly\s+update|monthly\s+recap|year\s+in\s+review|things\s+we\s+shipped|what\s+we\s+shipped|\bwe\s+shipped\b|engineering\s+blog|developer\s+digest|release\s+roundup|product\s+news|what(?:'|’)s\s+new\s+in|top\s+stories|top\s+questions|recommended\s+for\s+you|what\s+we(?:'|’)re\s+reading|blog\s+post|changelog|release\s+notes|product\s+update|introducing\b|new\s+feature|2\.0\s+is\s+here|webinar\s+replay|read\s+more|view\s+in\s+browser|quora\s+digest|medium\s+daily|substack)\b/i;
 
 const PROMO_OFFER_PATTERN =
   /\b(\d{1,2}%\s*off|flat\s+discount|student\s+discount|discount\s+offer|special\s+offer|exclusive\s+deal|exclusive\s+offer|limited[- ]time\s+(?:offer|deal)|flash\s+sale|clearance\s+sale|black\s+friday|cyber\s+monday|save\s+\d+%?|save\s+(?:₹|rs\.?|\$)\s*\d+|upgrade\s+now|get\s+pro|refer\s+a\s+friend|giveaway|sweepstakes|win\s+(?:₹|rs\.?|\$|up\s+to)|your\s+shot\s+at|contest|promo\s+code|coupon\s+code|use\s+code|claim\s+your|student\s+offer|free\s+trial\s+offer|shop\s+now)\b/i;
@@ -574,11 +575,20 @@ export function analyzeEmailMessage(
   // 4. Classify strictly (bill requires bill words + amount OR payment due phrase).
   const taskCategory = classifyTaskCategory(input.subject, input.body);
 
-  // 5. Confidence scoring (0-100) decides schedule vs. Needs review vs. drop.
+  // 5. Concentrate on Work-based, Study-based, and Application-related emails (plus strict bills/travel/delivery).
+  const isWorkStudyApp = isWorkStudyOrAppText(taskCategory, cleanTitle, input.subject, extracted.sourceSentence);
+  const isStrictBillOrTravel =
+    isStrictBillText(input.subject, input.subject, extracted.sourceSentence) ||
+    isDeliveryAlertText(input.subject, input.subject, extracted.sourceSentence) ||
+    isBusBookingAlertText(input.subject, input.subject, extracted.sourceSentence);
+  const isFocusedTask = isWorkStudyApp || isStrictBillOrTravel;
+
+  // 6. Confidence scoring (0-100) decides schedule vs. Needs review vs. drop.
   let confidence = 25;
   if (extracted.hasActionPhrase) confidence += 35;
   else if (extracted.hasWeakAction) confidence += 18;
   if (strongProof) confidence += 25;
+  if (isWorkStudyApp) confidence += 12;
   if (subjectHasAction) confidence += 10;
   if (isSenderImportant) confidence += 30;
   else if (isImportantOrStarred) confidence += 12;
@@ -589,6 +599,7 @@ export function analyzeEmailMessage(
     confidence += 15;
   }
 
+  if (!isFocusedTask && !isSenderImportant) confidence -= 28;
   if (extracted.isAmbiguousNumeric) confidence -= 22;
   if (noiseCheck.isBulkOrPromo && !isSenderImportant) confidence -= 25;
   if (noiseCheck.isPromoOffer && !isSenderImportant) confidence -= 20;
@@ -604,10 +615,13 @@ export function analyzeEmailMessage(
 
   const reasons: string[] = [];
   if (noiseCheck.isBulkOrPromo && !isSenderImportant) reasons.push(noiseCheck.reason);
+  if (!isFocusedTask && !isSenderImportant) reasons.push("Not clearly work, study, or application related.");
   if (extracted.isAmbiguousNumeric) reasons.push("Date format is ambiguous (DD/MM vs MM/DD).");
   if (!extracted.hasActionPhrase) reasons.push("Found a date without a clear action phrase.");
 
-  const needsReview = confidence < CONFIDENCE_AUTO_THRESHOLD && !isSenderImportant;
+  const needsReview =
+    !isSenderImportant &&
+    (confidence < CONFIDENCE_AUTO_THRESHOLD || extracted.isAmbiguousNumeric || !isFocusedTask);
   const senderBoost = isSenderImportant ? 25 : isInstitutionalSender ? 20 : isImportantOrStarred ? 15 : 8;
   const actionBoost = extracted.hasActionPhrase ? 12 : 4;
   const { score, priority } = computeDynamicPriority(extracted.deadlineMillis, nowMillis, {

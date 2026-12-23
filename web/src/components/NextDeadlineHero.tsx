@@ -10,6 +10,7 @@ export default function NextDeadlineHero({
   isMobile,
   onMarkDone,
   onSnooze,
+  onNotImportant,
   onOpenMail,
   onSelect
 }: {
@@ -19,6 +20,7 @@ export default function NextDeadlineHero({
   isMobile: boolean;
   onMarkDone: (id: number) => void;
   onSnooze: (id: number) => void;
+  onNotImportant: (id: number) => void;
   onOpenMail: (r: ReminderDTO) => void;
   onSelect: (r: ReminderDTO) => void;
 }) {
@@ -63,6 +65,13 @@ export default function NextDeadlineHero({
           onClick={() => onSnooze(reminder.id)}
         >
           Snooze 1 hour
+        </button>
+        <button
+          type="button"
+          className="btn btn-hero-muted"
+          onClick={() => onNotImportant(reminder.id)}
+        >
+          Not important
         </button>
       </div>
     </section>

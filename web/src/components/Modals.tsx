@@ -126,7 +126,7 @@ export function SenderRulesModal({
         </div>
         <p style={{ fontSize: 13, color: "var(--text-secondary)", marginBottom: 12 }}>
           Open any task or email to <strong>Mute sender</strong> or mark <strong>Always important</strong>.
-          Tapping &ldquo;Not a deadline&rdquo; twice suggests muting automatically.
+          Tapping &ldquo;Not important&rdquo; twice suggests muting automatically.
         </p>
         {visible.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--text-muted)", padding: "14px 0", textAlign: "center" }}>

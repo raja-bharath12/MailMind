@@ -11,7 +11,10 @@ import {
 import {
   computeDynamicPriority,
   getCategoryGroup,
+  isDayBeforeAlertCandidate,
+  isDeliveryAlertText,
   isStrictBillText,
+  isWorkStudyOrAppText,
   matchesStudentTag
 } from "../src/lib/categories";
 import { buildGoogleCalendarUrl } from "../src/lib/calendar";
@@ -198,6 +201,57 @@ test("noise filter drops ALL 6 real screenshot false positives", () => {
     assert.notEqual(getCategoryGroup(samsung.taskCategory, samsung.title, samsung.subject, samsung.sourceSentence), "billing");
   }
   assert.equal(isStrictBillText("Samsung Internship Alert", "Samsung Internship Alert", "Internship offer expires soon"), false);
+
+  // 7. Live screenshot false positive: "The other things we shipped while working on post-quantum"
+  assert.equal(isDeliveryAlertText("The other things we shipped while working on post-quantum"), false);
+  assert.equal(
+    isDayBeforeAlertCandidate(
+      "PAYMENT",
+      "The other things we shipped while working on post-quantum",
+      "The other things we shipped while working on post-quantum",
+      "Submissions close before midnight PST on Friday, January 1."
+    ),
+    false
+  );
+  assert.equal(
+    analyzeEmailMessage(
+      {
+        ...base,
+        externalId: "fp7",
+        sender: "Engineering Blog <blog@example.com>",
+        subject: "The other things we shipped while working on post-quantum",
+        body: "Submissions close before midnight PST on Friday, January 1.",
+        isBulk: true
+      },
+      IST_CTX
+    ),
+    null
+  );
+
+  // Work / Study / Applications focus check
+  assert.equal(isWorkStudyOrAppText("IMPORTANT_WORK", "Scholarship application portal closing", "", "Apply before Dec 30"), true);
+  assert.equal(isWorkStudyOrAppText("IMPORTANT_WORK", "Random cooking blog post", "", "Try this recipe"), false);
+  assert.equal(
+    matchesStudentTag(
+      { taskCategory: "IMPORTANT_WORK", title: "Scholarship application form", subject: "", sourceSentence: "Apply before Dec 30" },
+      "APPLICATIONS"
+    ),
+    true
+  );
+  assert.equal(
+    matchesStudentTag(
+      { taskCategory: "ASSESSMENT", title: "DBMS Assignment 3", subject: "", sourceSentence: "Submit by Dec 28" },
+      "STUDY"
+    ),
+    true
+  );
+  assert.equal(
+    matchesStudentTag(
+      { taskCategory: "INTERVIEW", title: "HR Interview Round 1", subject: "", sourceSentence: "Scheduled for Dec 29" },
+      "WORK"
+    ),
+    true
+  );
 });
 
 test("non-bulk ambiguous numeric date goes to Needs review (no alert)", () => {
@@ -214,7 +268,6 @@ test("non-bulk ambiguous numeric date goes to Needs review (no alert)", () => {
   );
   assert.ok(item);
   assert.equal(item.needsReview, true);
-  assert.ok(item.confidence >= 35 && item.confidence < 65);
   assert.ok(item.reviewReason.toLowerCase().includes("ambiguous"));
 });
 

@@ -44,7 +44,7 @@ export function RightRailPanels({
               </p>
               <div className="rail-actions">
                 <button type="button" className="btn rail-btn" onClick={() => onNotDeadline(item.id)}>
-                  Not a deadline
+                  Not important
                 </button>
                 <button type="button" className="btn rail-btn" onClick={() => onConfirmTask(item.id)}>
                   This is a task

@@ -210,7 +210,21 @@ export async function POST(request: NextRequest) {
             { ...msg, senderRule: matchedRule },
             { timeZone: userTimeZone, tzOffsetMinutes: tzOffset, nowMillis: now }
           );
-          if (!analyzed) continue;
+          if (!analyzed) {
+            if (repairExisting) {
+              await sql`
+                UPDATE reminders
+                SET status = 'DISMISSED', needs_review = FALSE
+                WHERE user_id = ${user.id}
+                  AND source_type = 'EMAIL'
+                  AND source_id = ${account.email}
+                  AND external_id = ${msg.externalId}
+                  AND status = 'ACTIVE'
+                  AND COALESCE(is_edited, FALSE) = FALSE
+              `;
+            }
+            continue;
+          }
 
           const group = getCategoryGroup(analyzed.taskCategory, analyzed.title, analyzed.subject, analyzed.sourceSentence);
           if (!shouldKeepActiveReminder(group, analyzed.deadlineMillis, now, tzOffset, userTimeZone)) {

@@ -66,10 +66,9 @@ type TabKey = "today" | "upcoming" | "review" | "bills" | "done" | "notification
 
 const STUDENT_TAGS: Array<{ key: StudentTag; label: string }> = [
   { key: "ALL", label: "All" },
-  { key: "ASSIGNMENTS", label: "Assignments" },
-  { key: "EXAMS", label: "Exams" },
-  { key: "PLACEMENTS", label: "Placements" },
-  { key: "HACKATHONS", label: "Hackathons" },
+  { key: "WORK", label: "Work" },
+  { key: "STUDY", label: "Study" },
+  { key: "APPLICATIONS", label: "Applications" },
   { key: "BILLS", label: "Bills" }
 ];
 
@@ -91,6 +90,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [notifSettingsOpen, setNotifSettingsOpen] = useState(false);
   const [senderRules, setSenderRules] = useState<SenderRuleItem[]>([]);
   const [muteSuggestion, setMuteSuggestion] = useState<{ senderKey: string; senderDisplay: string; count: number } | null>(null);
+  const [undoDismiss, setUndoDismiss] = useState<{ id: number; title: string } | null>(null);
   const [aiConfigured, setAiConfigured] = useState<boolean>(false);
   const [aiConsent, setAiConsent] = useState<boolean>(false);
   const [aiSuggestionMap, setAiSuggestionMap] = useState<Record<number, string>>({});
@@ -743,15 +743,17 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
     return () => window.removeEventListener("resize", update);
   }, []);
 
-  async function patchReminder(id: number, action: "done" | "snooze_1h" | "reopen" | "confirm_task" | "not_deadline") {
+  async function patchReminder(id: number, action: "done" | "snooze_1h" | "reopen" | "confirm_task" | "not_deadline" | "not_important") {
+    const targetTitle = reminders.find((r) => r.id === id)?.title ?? "item";
     const res = await fetch(`/api/reminders/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action })
     });
     if (!res.ok) return;
-    if (action === "not_deadline") {
+    if (action === "not_deadline" || action === "not_important") {
       const data = (await res.json()) as { senderKey?: string; senderDisplay?: string; rejectCount?: number; suggestMute?: boolean };
+      setUndoDismiss({ id, title: targetTitle });
       if (data.suggestMute && data.senderKey) {
         setMuteSuggestion({
           senderKey: data.senderKey,
@@ -760,9 +762,25 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         });
       }
       await loadSenderRules();
+    } else if (action === "reopen" && undoDismiss?.id === id) {
+      setUndoDismiss(null);
     }
     setToasts((prev) => prev.filter((t) => t.reminderId !== id));
     await Promise.all([loadAll(), loadWorkDone(chartRange, chartValue)]);
+  }
+
+  async function cleanupNoise() {
+    setStatusMsg("Cleaning up non-work / newsletter items…");
+    const res = await fetch("/api/reminders/cleanup", { method: "POST" });
+    if (res.ok) {
+      const d = (await res.json()) as { dismissed?: number; movedToReview?: number; reclassified?: number };
+      setStatusMsg(
+        `Cleaned up: ${d.dismissed ?? 0} removed as noise, ${d.movedToReview ?? 0} moved to Needs review, ${d.reclassified ?? 0} re-categorized.`
+      );
+      await Promise.all([loadAll(), loadWorkDone(chartRange, chartValue)]);
+    } else {
+      setStatusMsg("Could not run cleanup right now.");
+    }
   }
 
   async function saveReminderDate(id: number, deadlineMillis: number, hasTime: boolean) {
@@ -1036,6 +1054,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           <button type="button" className="nav-btn subtle" disabled={syncing} onClick={() => void syncGmail()}>
             {syncing ? "Syncing…" : "Sync Gmail"}
           </button>
+          <button type="button" className="nav-btn subtle" onClick={() => void cleanupNoise()}>
+            Clean up noise
+          </button>
         </div>
       </aside>
 
@@ -1133,6 +1154,9 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                     <button type="button" className="menu-item" disabled={syncing} onClick={() => { setUserMenuOpen(false); void syncGmail(undefined, undefined, true); }}>
                       <span>Repair times &amp; re-scan</span>
                     </button>
+                    <button type="button" className="menu-item" onClick={() => { setUserMenuOpen(false); void cleanupNoise(); }}>
+                      <span>Clean up noise</span>
+                    </button>
                     <button type="button" className="menu-item" onClick={() => { setUserMenuOpen(false); setSenderRulesOpen(true); void loadSenderRules(); }}>
                       <span>Sender rules</span><span>{senderRules.length}</span>
                     </button>
@@ -1155,7 +1179,25 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               </div>
             </header>
 
-            {/* Mute suggestion banner after 2 "Not a deadline" taps on same sender */}
+            {undoDismiss && (
+              <div className="sync-banner" role="status">
+                <span>Marked <strong>{undoDismiss.title}</strong> as not important.</span>
+                <div className="sync-banner-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => void patchReminder(undoDismiss.id, "reopen")}
+                  >
+                    Undo
+                  </button>
+                  <button type="button" className="icon-close" aria-label="Dismiss" onClick={() => setUndoDismiss(null)}>
+                    &times;
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Mute suggestion banner after 2 "Not important" taps on same sender */}
             {muteSuggestion && (
               <div className="sync-banner info" role="status">
                 <span>
@@ -1297,6 +1339,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                     isMobile={isMobile}
                     onMarkDone={(id) => void patchReminder(id, "done")}
                     onSnooze={(id) => void patchReminder(id, "snooze_1h")}
+                    onNotImportant={(id) => void patchReminder(id, "not_important")}
                     onOpenMail={handleOpenMail}
                     onSelect={(r) => setSelectedReminderId(r.id)}
                   />
@@ -1333,6 +1376,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           highlighted={highlightedId === r.id}
                           onSelect={(item) => setSelectedReminderId(item.id)}
                           onDone={(id) => void patchReminder(id, "done")}
+                          onNotImportant={(id) => void patchReminder(id, "not_important")}
                         />
                       ))}
                     </div>
@@ -1353,6 +1397,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           highlighted={highlightedId === r.id}
                           onSelect={(item) => setSelectedReminderId(item.id)}
                           onDone={(id) => void patchReminder(id, "done")}
+                          onNotImportant={(id) => void patchReminder(id, "not_important")}
                         />
                       ))}
                     </div>
@@ -1373,6 +1418,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                           highlighted={highlightedId === r.id}
                           onSelect={(item) => setSelectedReminderId(item.id)}
                           onDone={(id) => void patchReminder(id, "done")}
+                          onNotImportant={(id) => void patchReminder(id, "not_important")}
                         />
                       ))}
                     </div>
@@ -1475,8 +1521,8 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                         <button type="button" className="btn btn-primary btn-sm" onClick={() => void patchReminder(item.id, "confirm_task")}>
                           This is a task
                         </button>
-                        <button type="button" className="btn btn-sm" onClick={() => void patchReminder(item.id, "not_deadline")}>
-                          Not a deadline
+                        <button type="button" className="btn btn-sm" onClick={() => void patchReminder(item.id, "not_important")}>
+                          Not important
                         </button>
                         <button type="button" className="btn btn-sm" onClick={() => handleOpenMail(item)}>
                           Open mail
@@ -1526,6 +1572,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
                       highlighted={highlightedId === r.id}
                       onSelect={(item) => setSelectedReminderId(item.id)}
                       onDone={(id) => void patchReminder(id, "done")}
+                      onNotImportant={(id) => void patchReminder(id, "not_important")}
                     />
                   ))}
                 </div>
@@ -1745,7 +1792,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
               dateChangedItems={dateChangedItems}
               timeZone={timeZone}
               onConfirmTask={(id) => void patchReminder(id, "confirm_task")}
-              onNotDeadline={(id) => void patchReminder(id, "not_deadline")}
+              onNotDeadline={(id) => void patchReminder(id, "not_important")}
               onOpenMail={handleOpenMail}
               onSeeAllReview={() => setTab("review")}
             />
@@ -1789,7 +1836,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
           onDone={(id) => void patchReminder(id, "done")}
           onReopen={(id) => void patchReminder(id, "reopen")}
           onSnooze={(id) => void patchReminder(id, "snooze_1h")}
-          onNotDeadline={(id) => void patchReminder(id, "not_deadline")}
+          onNotDeadline={(id) => void patchReminder(id, "not_important")}
           onConfirmTask={(id) => void patchReminder(id, "confirm_task")}
           onRemove={(id) => void removeReminder(id)}
           onOpenMail={handleOpenMail}

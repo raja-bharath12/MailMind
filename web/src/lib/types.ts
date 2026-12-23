@@ -9,7 +9,16 @@ export type TaskCategory =
   | "IMPORTANT_WORK";
 export type SourceType = "EMAIL" | "SMS" | "MANUAL";
 export type AlertKind = "MORNING" | "DUE" | "FOLLOWUP";
-export type StudentTag = "ALL" | "ASSIGNMENTS" | "EXAMS" | "PLACEMENTS" | "HACKATHONS" | "BILLS";
+export type StudentTag =
+  | "ALL"
+  | "WORK"
+  | "STUDY"
+  | "APPLICATIONS"
+  | "BILLS"
+  | "ASSIGNMENTS"
+  | "EXAMS"
+  | "PLACEMENTS"
+  | "HACKATHONS";
 
 export interface SessionUser {
   id: string;
