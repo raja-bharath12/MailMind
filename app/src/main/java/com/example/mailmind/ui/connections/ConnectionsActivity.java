@@ -172,45 +172,7 @@ public class ConnectionsActivity extends AppCompatActivity {
             public void onUpdateAvailable(@NonNull AppUpdateChecker.UpdateInfo info) {
                 binding.checkUpdateButton.setEnabled(true);
                 binding.updateStatusText.setText("New version available: v" + info.versionName);
-                String msg = info.releaseNotes.isEmpty()
-                        ? "MailMind v" + info.versionName + " is ready to download and install."
-                        : info.releaseNotes + "\n\nDownload and install MailMind v" + info.versionName + "?";
-                AlertDialog.Builder builder = new AlertDialog.Builder(ConnectionsActivity.this)
-                        .setTitle("Update available (v" + info.versionName + ")")
-                        .setMessage(msg)
-                        .setCancelable(!info.forceUpdate)
-                        .setPositiveButton("Update & Install", (d, w) ->
-                                AppUpdateChecker.downloadAndInstall(
-                                        ConnectionsActivity.this,
-                                        info,
-                                        new AppUpdateChecker.InstallCallback() {
-                                            @Override
-                                            public void onStatus(@NonNull String message) {
-                                                binding.updateStatusText.setText(message);
-                                            }
-
-                                            @Override
-                                            public void onError(@NonNull String message) {
-                                                binding.updateStatusText.setText(message);
-                                                Snackbar.make(binding.connectionsRoot, message, Snackbar.LENGTH_LONG).show();
-                                            }
-
-                                            @Override
-                                            public void onNeedsInstallPermission() {
-                                                binding.updateStatusText.setText("Allow installing updates, then tap Check for updates again.");
-                                            }
-
-                                            @Override
-                                            public void onReadyToInstall() {
-                                                binding.updateStatusText.setText("Opening Android installer…");
-                                            }
-                                        }
-                                )
-                        );
-                if (!info.forceUpdate) {
-                    builder.setNegativeButton("Later", null);
-                }
-                builder.show();
+                com.example.mailmind.ui.update.UpdateDialogHelper.showUpdateDialog(ConnectionsActivity.this, info);
             }
 
             @Override

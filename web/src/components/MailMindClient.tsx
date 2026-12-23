@@ -164,6 +164,7 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
   const [updateStatusText, setUpdateStatusText] = useState("");
   const [androidDownloadUrl, setAndroidDownloadUrl] = useState("");
   const [androidVersionName, setAndroidVersionName] = useState("");
+  const [whatsNewModal, setWhatsNewModal] = useState<{ label: string; highlights: string[] } | null>(null);
   const initialBuildIdRef = useRef<string | null>(null);
   const notifiedBuildRef = useRef<string | null>(null);
   const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
@@ -760,11 +761,31 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         const data = (await res.json()) as {
           version?: string;
           buildId?: string;
+          webHighlights?: string[];
           android?: { downloadUrl?: string; latestVersionName?: string };
         };
         const incoming = (data.buildId || "").trim();
         if (incoming) {
-          setAppVersionLabel(`v${data.version || "1.0.0"} · ${incoming.slice(0, 7)}`);
+          const label = `v${data.version || "1.0.0"} · ${incoming.slice(0, 7)}`;
+          setAppVersionLabel(label);
+          // Show "What's New" automatically on first load after the web app updates (never spam first-time visitors).
+          try {
+            const seenKey = "mailmind_last_seen_build";
+            const lastSeen = window.localStorage.getItem(seenKey);
+            if (!lastSeen) {
+              window.localStorage.setItem(seenKey, incoming);
+            } else if (lastSeen !== incoming && !initialBuildIdRef.current) {
+              window.localStorage.setItem(seenKey, incoming);
+              setWhatsNewModal({
+                label,
+                highlights: Array.isArray(data.webHighlights) && data.webHighlights.length > 0
+                  ? data.webHighlights
+                  : ["Bug fixes, performance improvements, and updated sync reliability."]
+              });
+            }
+          } catch {
+            // Ignore localStorage access errors.
+          }
         }
         if (data.android?.downloadUrl?.startsWith("https://")) {
           setAndroidDownloadUrl(data.android.downloadUrl);
@@ -2205,6 +2226,30 @@ export default function MailMindClient({ user }: { user: SessionUser }) {
         open={notifSettingsOpen}
         onClose={() => setNotifSettingsOpen(false)}
       />
+
+      {whatsNewModal && (
+        <div className="modal-backdrop" onClick={() => setWhatsNewModal(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="What is new in MailMind">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <h2>MailMind updated</h2>
+              <button type="button" className="icon-close" onClick={() => setWhatsNewModal(null)}>&times;</button>
+            </div>
+            <p className="v2-empty-sm" style={{ marginBottom: 12 }}>
+              You&apos;re now running <strong>{whatsNewModal.label}</strong>. Here&apos;s what changed:
+            </p>
+            <ul className="conn-steps" style={{ marginBottom: 18 }}>
+              {whatsNewModal.highlights.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button type="button" className="btn btn-primary" onClick={() => setWhatsNewModal(null)}>
+                Got it
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

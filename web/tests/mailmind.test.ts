@@ -39,6 +39,7 @@ import { isValidPushEndpoint } from "../src/lib/push";
 import { rankTopTasks } from "../src/lib/prioritize";
 import { computeInsights } from "../src/lib/insights";
 import { extractActionChecklist, extractTextFromPdfBuffer, isCancellationText } from "../src/lib/smart_extract";
+import { parseGitHubRelease } from "../src/lib/releases";
 import zlib from "node:zlib";
 
 // Fixed IST anchor: 2026-12-23 09:00:00 IST (03:30:00 UTC)
@@ -654,4 +655,37 @@ test("Phase 5: cancellation detection, redacted checklist extraction, and compre
   ]);
   const extracted = extractTextFromPdfBuffer(pdf);
   assert.ok(extracted.includes("Submit exam form by 30 Dec 2026"));
+});
+
+test("parseGitHubRelease parses APK asset, metadata markers, and rejects drafts or HTTP", () => {
+  const parsed = parseGitHubRelease({
+    tag_name: "v2.3.0",
+    html_url: "https://github.com/raja-bharath12/MailMind/releases/tag/v2.3.0",
+    body: "VERSION_CODE: 5\nSHA256: 4d57be1a97ee8c8c02d4f21572e8adb4472e59d0b1bcc73c4a10d226730d4a60\nFORCE_UPDATE: true\n\n- Faster background sync\n- New What's New dialog",
+    assets: [
+      { name: "MailMind-v2.3.0.apk", browser_download_url: "https://github.com/raja-bharath12/MailMind/releases/download/v2.3.0/MailMind-v2.3.0.apk" }
+    ]
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.latestVersionCode, 5);
+  assert.equal(parsed.latestVersionName, "2.3.0");
+  assert.equal(parsed.forceUpdate, true);
+  assert.ok(!parsed.releaseNotes.includes("VERSION_CODE"));
+  assert.ok(parsed.releaseNotes.includes("Faster background sync"));
+
+  assert.equal(
+    parseGitHubRelease({
+      tag_name: "v2.3.0",
+      draft: true,
+      assets: [{ name: "a.apk", browser_download_url: "https://github.com/a/b/a.apk" }]
+    }),
+    null
+  );
+  assert.equal(
+    parseGitHubRelease({
+      tag_name: "v2.3.0",
+      assets: [{ name: "a.apk", browser_download_url: "http://example.com/a.apk" }]
+    }),
+    null
+  );
 });

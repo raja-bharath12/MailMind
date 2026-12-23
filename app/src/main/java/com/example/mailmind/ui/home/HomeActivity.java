@@ -146,6 +146,7 @@ public class HomeActivity extends AppCompatActivity {
 
         viewModel.syncIfNeeded();
         com.example.mailmind.work.MailSyncWorker.enqueuePeriodic(this);
+        com.example.mailmind.ui.update.UpdateDialogHelper.showWhatsNewIfUpdated(this);
         checkForAppUpdate();
     }
 
@@ -181,51 +182,7 @@ public class HomeActivity extends AppCompatActivity {
     }
 
     private void showUpdateDialog(@NonNull com.example.mailmind.update.AppUpdateChecker.UpdateInfo info) {
-        if (isFinishing() || isDestroyed()) {
-            return;
-        }
-        String message = info.releaseNotes.isEmpty()
-                ? "MailMind " + info.versionName + " is available. Download and install now?"
-                : info.releaseNotes + "\n\nDownload and install MailMind " + info.versionName + "?";
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                .setTitle("Update available (" + info.versionName + ")")
-                .setMessage(message)
-                .setCancelable(!info.forceUpdate)
-                .setPositiveButton("Update & Install", (d, w) ->
-                        com.example.mailmind.update.AppUpdateChecker.downloadAndInstall(
-                                HomeActivity.this,
-                                info,
-                                new com.example.mailmind.update.AppUpdateChecker.InstallCallback() {
-                                    @Override
-                                    public void onStatus(@NonNull String msg) {
-                                        Snackbar.make(binding.homeRoot, msg, Snackbar.LENGTH_SHORT).show();
-                                    }
-
-                                    @Override
-                                    public void onError(@NonNull String msg) {
-                                        Snackbar.make(binding.homeRoot, msg, Snackbar.LENGTH_LONG).show();
-                                    }
-
-                                    @Override
-                                    public void onNeedsInstallPermission() {
-                                        Snackbar.make(
-                                                binding.homeRoot,
-                                                "Allow MailMind to install updates, then tap Update again.",
-                                                Snackbar.LENGTH_LONG
-                                        ).show();
-                                    }
-
-                                    @Override
-                                    public void onReadyToInstall() {
-                                        Snackbar.make(binding.homeRoot, "Opening installer…", Snackbar.LENGTH_SHORT).show();
-                                    }
-                                }
-                        )
-                );
-        if (!info.forceUpdate) {
-            builder.setNegativeButton("Later", null);
-        }
-        builder.show();
+        com.example.mailmind.ui.update.UpdateDialogHelper.showUpdateDialog(this, info);
     }
 
     private void checkForAppUpdate() {

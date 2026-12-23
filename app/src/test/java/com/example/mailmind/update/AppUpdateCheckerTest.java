@@ -59,4 +59,11 @@ public class AppUpdateCheckerTest {
             tmp.delete();
         }
     }
+
+    @Test
+    public void formatsDownloadSizesHumanReadably() {
+        assertEquals("512 B", AppUpdateChecker.formatBytes(512L));
+        assertEquals("2.0 KB", AppUpdateChecker.formatBytes(2048L));
+        assertEquals("11.0 MB", AppUpdateChecker.formatBytes(11L * 1024L * 1024L));
+    }
 }

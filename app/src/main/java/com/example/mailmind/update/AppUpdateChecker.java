@@ -56,6 +56,7 @@ public final class AppUpdateChecker {
     private static final String CHANNEL_UPDATES_ID = "mailmind_app_updates";
     private static final String PREFS_UPDATES = "mailmind_updates";
     private static final String KEY_LAST_NOTIFIED_VERSION = "last_notified_version_code";
+    private static final String KEY_LAST_SEEN_VERSION = "last_seen_version_code";
     private static final int NOTIFICATION_ID_UPDATE = 9901;
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
 
@@ -112,6 +113,42 @@ public final class AppUpdateChecker {
         void onNeedsInstallPermission();
 
         void onReadyToInstall();
+    }
+
+    public interface ProgressCallback extends InstallCallback {
+        void onProgress(int percent, long downloadedBytes, long totalBytes);
+
+        void onVerifying();
+    }
+
+    /**
+     * Returns true once immediately after upgrading from an older versionCode.
+     * Records the initial version silently on first install so new users aren't interrupted.
+     */
+    public static boolean checkIfAppWasUpdated(@NonNull Context context) {
+        SharedPreferences prefs = context.getApplicationContext()
+                .getSharedPreferences(PREFS_UPDATES, Context.MODE_PRIVATE);
+        int lastSeen = prefs.getInt(KEY_LAST_SEEN_VERSION, 0);
+        if (lastSeen == 0) {
+            prefs.edit().putInt(KEY_LAST_SEEN_VERSION, BuildConfig.VERSION_CODE).apply();
+            return false;
+        }
+        return BuildConfig.VERSION_CODE > lastSeen;
+    }
+
+    public static void markVersionSeen(@NonNull Context context) {
+        context.getApplicationContext()
+                .getSharedPreferences(PREFS_UPDATES, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_LAST_SEEN_VERSION, BuildConfig.VERSION_CODE)
+                .apply();
+    }
+
+    @NonNull
+    public static String formatBytes(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     private AppUpdateChecker() {
@@ -339,17 +376,33 @@ public final class AppUpdateChecker {
                     mainHandler().post(() -> callback.onError("Download failed (HTTP " + response.code() + ")."));
                     return;
                 }
+                long totalBytes = response.body().contentLength();
+                long downloaded = 0L;
+                int lastPercent = -1;
                 try (InputStream in = response.body().byteStream();
                      FileOutputStream out = new FileOutputStream(apkFile)) {
                     byte[] buffer = new byte[8192];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
                         out.write(buffer, 0, read);
+                        downloaded += read;
+                        if (callback instanceof ProgressCallback && totalBytes > 0L) {
+                            int pct = (int) Math.min(100L, (downloaded * 100L) / totalBytes);
+                            if (pct != lastPercent) {
+                                lastPercent = pct;
+                                final long dl = downloaded;
+                                mainHandler().post(() -> ((ProgressCallback) callback).onProgress(pct, dl, totalBytes));
+                            }
+                        }
                     }
                 }
             } catch (Exception e) {
                 mainHandler().post(() -> callback.onError("Could not download update. Check your internet connection."));
                 return;
+            }
+
+            if (callback instanceof ProgressCallback) {
+                mainHandler().post(() -> ((ProgressCallback) callback).onVerifying());
             }
 
             if (!info.sha256.isEmpty() && !verifySha256(apkFile, info.sha256)) {

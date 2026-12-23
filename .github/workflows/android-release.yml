@@ -1,0 +1,101 @@
+name: Android Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Release notes shown inside MailMind update dialog"
+        required: false
+        default: "Bug fixes, sync improvements, and UI polish."
+      force_update:
+        description: "Require older apps to update before continuing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Check required signing secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PWD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PWD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PWD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PWD" ]; then
+            echo "::error::Missing Android signing secrets. Add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          if [ -z "$WEB_CLIENT_ID" ]; then
+            echo "::error::Missing GOOGLE_WEB_CLIENT_ID secret."
+            exit 1
+          fi
+
+      - name: Write local.properties and keystore.properties
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PWD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PWD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+          API_URL: ${{ vars.API_BASE_URL || 'https://mail-mind-web-chi.vercel.app' }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > release.jks
+          printf "storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
+            "$KEYSTORE_PWD" "$KEY_ALIAS" "$KEY_PWD" > keystore.properties
+          printf "GOOGLE_WEB_CLIENT_ID=%s\nAPI_BASE_URL=%s\n" \
+            "$WEB_CLIENT_ID" "$API_URL" > local.properties
+
+      - name: Run unit tests & build signed release APK
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Prepare APK metadata
+        id: meta
+        run: |
+          VERSION_CODE=$(grep -E 'versionCode\s+[0-9]+' app/build.gradle | head -n1 | grep -oE '[0-9]+')
+          VERSION_NAME=$(grep -E "versionName\s+'[^']+'" app/build.gradle | head -n1 | sed -E "s/.*'([^']+)'.*/\1/")
+          APK_OUT="MailMind-v${VERSION_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_OUT"
+          SHA256=$(sha256sum "$APK_OUT" | awk '{print $1}')
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_file=$APK_OUT" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release (auto-discovered by /api/version)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version_name }}
+          name: MailMind v${{ steps.meta.outputs.version_name }}
+          files: ${{ steps.meta.outputs.apk_file }}
+          body: |
+            VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+            SHA256: ${{ steps.meta.outputs.sha256 }}
+            FORCE_UPDATE: ${{ github.event.inputs.force_update || 'false' }}
+
+            ${{ github.event.inputs.release_notes || 'Bug fixes, background sync improvements, and UI polish.' }}
+
+      - name: Cleanup signing files
+        if: always()
+        run: rm -f release.jks keystore.properties local.properties
