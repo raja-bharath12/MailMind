@@ -55,6 +55,8 @@
                     android:layout_marginStart="6dp"
                     android:background="@drawable/bg_badge_pill"
                     android:backgroundTint="@color/color_primary_container"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:paddingHorizontal="9dp"
                     android:paddingVertical="3dp"
                     android:textAppearance="?attr/textAppearanceLabelSmall"

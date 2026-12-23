@@ -64,7 +64,7 @@ export default function ConnectionsView({
 }) {
   return (
     <section className="connections-grid" aria-label="Connections and settings">
-      <div className="v2-card">
+      <div className="v2-card conn-card-wide">
         <div className="v2-card-head">
           <h3>Install app &amp; updates</h3>
           {appVersionLabel && <span className="tag src">{appVersionLabel}</span>}

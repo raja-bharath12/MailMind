@@ -255,7 +255,7 @@
     <!-- Slide-out "Work Done" Analytics Chart Drawer -->
     <LinearLayout
         android:id="@+id/workDoneDrawerPanel"
-        android:layout_width="360dp"
+        android:layout_width="320dp"
         android:layout_height="match_parent"
         android:layout_gravity="end"
         android:background="@color/color_surface"
