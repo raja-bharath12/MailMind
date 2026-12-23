@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { authenticateRequest } from "@/lib/auth";
 import { extractSenderKey } from "@/lib/categories";
-import { ensureSenderRulesTable, getSql } from "@/lib/db";
+import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 
@@ -11,19 +11,20 @@ export async function GET(request: NextRequest) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
   try {
-    await ensureSenderRulesTable();
+    await ensureSchemaUpgrades();
     const sql = getSql();
     const rows = (await sql`
-      SELECT id, sender_key, rule, created_at
+      SELECT id, sender_key, rule, reject_count, created_at
       FROM sender_rules
       WHERE user_id = ${user.id}
       ORDER BY created_at DESC
-    `) as Array<{ id: number; sender_key: string; rule: "MUTE" | "IMPORTANT"; created_at: number }>;
+    `) as Array<{ id: number; sender_key: string; rule: string; reject_count: number; created_at: number }>;
     return jsonNoStore({
       rules: rows.map((r) => ({
         id: Number(r.id),
         senderKey: String(r.sender_key),
         rule: String(r.rule),
+        rejectCount: Number(r.reject_count ?? 0),
         createdAt: Number(r.created_at)
       }))
     });
@@ -64,22 +65,22 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await ensureSenderRulesTable();
+    await ensureSchemaUpgrades();
     const sql = getSql();
     const now = Date.now();
     await sql`
-      INSERT INTO sender_rules (user_id, sender_key, rule, created_at)
-      VALUES (${user.id}, ${senderKey}, ${rule}, ${now})
+      INSERT INTO sender_rules (user_id, sender_key, rule, reject_count, created_at)
+      VALUES (${user.id}, ${senderKey}, ${rule}, 0, ${now})
       ON CONFLICT (user_id, sender_key) DO UPDATE SET rule = EXCLUDED.rule, created_at = EXCLUDED.created_at
     `;
 
-    // Apply immediately to existing reminders matching either sender email or display name.
+    // Apply immediately to existing reminders matching sender email or display name.
     const matchEmail = `%${senderKey}%`;
     const matchName = displayHint.length >= 3 ? `%${displayHint}%` : matchEmail;
     if (rule === "MUTE") {
       await sql`
         UPDATE reminders
-        SET status = 'DISMISSED'
+        SET status = 'DISMISSED', needs_review = FALSE
         WHERE user_id = ${user.id}
           AND status = 'ACTIVE'
           AND (LOWER(sender) LIKE ${matchEmail} OR LOWER(sender) LIKE ${matchName})
@@ -87,7 +88,7 @@ export async function POST(request: NextRequest) {
     } else {
       await sql`
         UPDATE reminders
-        SET priority = 'HIGH', score = GREATEST(score, 85)
+        SET priority = 'HIGH', score = GREATEST(score, 85), needs_review = FALSE, confidence = 100
         WHERE user_id = ${user.id}
           AND status = 'ACTIVE'
           AND (LOWER(sender) LIKE ${matchEmail} OR LOWER(sender) LIKE ${matchName})
@@ -114,7 +115,7 @@ export async function DELETE(request: NextRequest) {
   }
 
   try {
-    await ensureSenderRulesTable();
+    await ensureSchemaUpgrades();
     const sql = getSql();
     await sql`DELETE FROM sender_rules WHERE id = ${id} AND user_id = ${user.id}`;
     return jsonNoStore({ ok: true });

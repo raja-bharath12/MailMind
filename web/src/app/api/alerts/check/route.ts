@@ -13,9 +13,10 @@ import {
   startOfDayWithOffset,
   toYmdWithOffset
 } from "@/lib/categories";
-import { getSql } from "@/lib/db";
+import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
+import { formatShortDateInZone, formatTimeInZone, isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
 import type { AlertKind, NotificationDTO, Priority, SourceType, TaskCategory } from "@/lib/types";
 
 const FOLLOWUP_DELAY_MS = 15 * 60 * 1000;
@@ -36,12 +37,16 @@ export async function POST(request: NextRequest) {
   }
 
   let tzOffset = 0;
+  let requestedTimeZone: string | null = null;
   let selectedAccount = "";
   try {
     const text = await request.text();
     if (text.trim()) {
-      const parsed = JSON.parse(text) as { tzOffset?: number; account?: string };
+      const parsed = JSON.parse(text) as { tzOffset?: number; timezone?: string; account?: string };
       tzOffset = clampTzOffset(parsed.tzOffset);
+      if (isValidTimeZone(parsed.timezone)) {
+        requestedTimeZone = parsed.timezone.trim();
+      }
       if (typeof parsed.account === "string") {
         selectedAccount = parsed.account.trim().toLowerCase();
       }
@@ -51,13 +56,27 @@ export async function POST(request: NextRequest) {
   }
 
   const sql = getSql();
-  const now = Date.now();
-  const todayStart = startOfDayWithOffset(now, tzOffset);
-  const todayYmd = toYmdWithOffset(now, tzOffset);
-  const tomorrowYmd = toYmdWithOffset(todayStart + DAY_MS, tzOffset);
+  await ensureSchemaUpgrades();
 
+  let userTimeZone = normalizeTimeZone(requestedTimeZone, tzOffset);
+  if (!requestedTimeZone) {
+    const tzRows = (await sql`SELECT timezone FROM users WHERE id = ${user.id} LIMIT 1`) as Array<{ timezone?: string }>;
+    if (isValidTimeZone(tzRows[0]?.timezone)) {
+      userTimeZone = tzRows[0]!.timezone!;
+    }
+  }
+
+  const now = Date.now();
+  const todayStart = startOfDayWithOffset(now, tzOffset, userTimeZone);
+  const todayYmd = toYmdWithOffset(now, tzOffset, userTimeZone);
+  const tomorrowYmd = toYmdWithOffset(todayStart + DAY_MS, tzOffset, userTimeZone);
+
+  // Never send alerts for low-confidence "Needs review" reminders.
   const active = (await sql`
-    SELECT * FROM reminders WHERE user_id = ${user.id} AND status = 'ACTIVE'
+    SELECT * FROM reminders
+    WHERE user_id = ${user.id}
+      AND status = 'ACTIVE'
+      AND COALESCE(needs_review, FALSE) = FALSE
   `) as Record<string, unknown>[];
 
   const triggered: NotificationDTO[] = [];
@@ -73,24 +92,24 @@ export async function POST(request: NextRequest) {
     const priority = String(r.priority) as Priority;
     const category = String(r.task_category) as TaskCategory;
     const deadlineMillis = Number(r.deadline_millis);
+    const hasTime = r.has_time === undefined ? true : Boolean(r.has_time);
     const customAt = Number(r.custom_remind_at_millis);
     const followupEnabled = Boolean(r.followup_check_enabled);
     const notifiedMainAt = Number(r.notified_main_at);
     const notifiedFollowupAt = Number(r.notified_followup_at);
 
-    // Scope alert dispatch when caller is viewing a specific account.
     if (selectedAccount && sourceType === "EMAIL" && sourceId !== selectedAccount) {
       continue;
     }
 
-    const dueYmd = toYmdWithOffset(deadlineMillis, tzOffset);
+    const dueYmd = toYmdWithOffset(deadlineMillis, tzOffset, userTimeZone);
     const isSecurity = isSecurityAlertText(category, title, subject, sourceSentence);
     const isDayBeforeType = !isSecurity && isDayBeforeAlertCandidate(category, title, subject, sourceSentence);
     const subLabel = isSecurity ? "Security Alert" : isDayBeforeType ? getBillingSubLabel(title, subject, sourceSentence) : "Due Today";
-    const alreadyAlertedToday = notifiedMainAt > 0 && toYmdWithOffset(notifiedMainAt, tzOffset) === todayYmd;
+    const alreadyAlertedToday = notifiedMainAt > 0 && toYmdWithOffset(notifiedMainAt, tzOffset, userTimeZone) === todayYmd;
     const snoozePending = customAt > now;
+    const timeSuffix = hasTime ? ` (${formatTimeInZone(deadlineMillis, userTimeZone, tzOffset)})` : "";
 
-    // 0. High-priority account security warning (last 7 days + today).
     if (isSecurity && deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS) {
       if (!alreadyAlertedToday && !snoozePending) {
         const message = `Security alert${sender ? ` from ${sender}` : ""}: "${title}". Review immediately and ignore if recognized.`;
@@ -117,13 +136,11 @@ export async function POST(request: NextRequest) {
       continue;
     }
 
-    // 1. Overdue payment / e-bill / delivery / bus booking (past 1–7 days): daily escalating alert.
     if (isDayBeforeType && deadlineMillis < todayStart && deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS) {
       if (!alreadyAlertedToday && !snoozePending) {
-        const daysOverdue = getBillingDaysOverdue(deadlineMillis, now, tzOffset);
-        const dueLabel = new Date(deadlineMillis).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        const daysOverdue = getBillingDaysOverdue(deadlineMillis, now, tzOffset, userTimeZone);
+        const dueLabel = formatShortDateInZone(deadlineMillis, userTimeZone, tzOffset);
         const message = `${subLabel} overdue by ${daysOverdue} day${daysOverdue === 1 ? "" : "s"} (due ${dueLabel}). Please check "${title}"${sender ? ` — ${sender}` : ""}.`;
-
         await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
           INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
@@ -147,11 +164,9 @@ export async function POST(request: NextRequest) {
       continue;
     }
 
-    // 2. Day-before (Tomorrow) alert for payment, e-bill, delivery, and bus booking.
     if (isDayBeforeType && dueYmd === tomorrowYmd) {
       if (!alreadyAlertedToday && !snoozePending) {
-        const timeLabel = new Date(deadlineMillis).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-        const message = `Tomorrow (${timeLabel}) · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`;
+        const message = `Tomorrow${timeSuffix} · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`;
         await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
           INSERT INTO notifications (user_id, reminder_id, kind, title, sender, source_type, priority, message, deadline_millis, fired_at_millis, is_read)
@@ -175,14 +190,12 @@ export async function POST(request: NextRequest) {
       continue;
     }
 
-    // 3. Current date (Today) due mail — show immediately on the due date in Alerts.
     if (dueYmd === todayYmd) {
       if (!alreadyAlertedToday && !snoozePending) {
         const kind: AlertKind = "DUE";
-        const timeLabel = new Date(deadlineMillis).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
         const message = isDayBeforeType
-          ? `Due today (${timeLabel}) · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`
-          : `Due today (${timeLabel}): "${title}"${sender ? ` (${sender})` : ""}.`;
+          ? `Due today${timeSuffix} · ${subLabel}: "${title}"${sender ? ` — ${sender}` : ""}.`
+          : `Due today${timeSuffix}: "${title}"${sender ? ` (${sender})` : ""}.`;
 
         await sql`UPDATE reminders SET notified_main_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
@@ -206,7 +219,7 @@ export async function POST(request: NextRequest) {
       }
 
       const followAt = Math.max(deadlineMillis, customAt) + FOLLOWUP_DELAY_MS;
-      if (followupEnabled && followAt <= now && notifiedFollowupAt < followAt) {
+      if (hasTime && followupEnabled && followAt <= now && notifiedFollowupAt < followAt) {
         const message = buildFollowupQuestion(category, title);
         await sql`UPDATE reminders SET notified_followup_at = ${now} WHERE id = ${id} AND user_id = ${user.id}`;
         const rows = (await sql`
@@ -234,5 +247,5 @@ export async function POST(request: NextRequest) {
   if (triggered.length > 0) {
     metric("mailmind.alerts.triggered", triggered.length, { outcome: "success" });
   }
-  return jsonNoStore({ triggered });
+  return jsonNoStore({ triggered, timeZone: userTimeZone });
 }

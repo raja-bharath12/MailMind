@@ -4,12 +4,14 @@ import { analyzeEmailMessage } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
 import { clampTzOffset, extractSenderKey, getCategoryGroup, shouldKeepActiveReminder } from "@/lib/categories";
 import { buildTokenAad, decryptToken, encryptToken } from "@/lib/crypto";
-import { ensureSenderRulesTable, getSql } from "@/lib/db";
+import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { fetchGmailPage, GMAIL_ALL_MAIL_QUERY, refreshGoogleAccessToken } from "@/lib/gmail";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
+import { isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
 
 const SAFE_PAGE_TOKEN = /^[a-zA-Z0-9_-]{1,256}$/;
+const ONE_HOUR_MS = 60 * 60 * 1000;
 
 function classifyError(error: unknown): string {
   const msg = error instanceof Error ? error.message : "";
@@ -34,7 +36,6 @@ export async function POST(request: NextRequest) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
 
-  // Allow paginated full-inbox sync loops (50 emails per call).
   const rl = checkRateLimit("sync", user.id, 45, 60_000);
   if (!rl.allowed) {
     const res = jsonNoStore(
@@ -45,7 +46,15 @@ export async function POST(request: NextRequest) {
     return res;
   }
 
-  let body: { pageToken?: string; accountIndex?: number; pageSize?: number; tzOffset?: number; accountEmail?: string } = {};
+  let body: {
+    pageToken?: string;
+    accountIndex?: number;
+    pageSize?: number;
+    tzOffset?: number;
+    timezone?: string;
+    accountEmail?: string;
+    repairExisting?: boolean;
+  } = {};
   try {
     const text = await request.text();
     if (text.trim()) {
@@ -56,6 +65,8 @@ export async function POST(request: NextRequest) {
   }
 
   const tzOffset = clampTzOffset(body.tzOffset);
+  const requestedTimeZone = isValidTimeZone(body.timezone) ? body.timezone.trim() : null;
+  const repairExisting = Boolean(body.repairExisting);
   const onlyAccountEmail = typeof body.accountEmail === "string" ? body.accountEmail.trim().toLowerCase() : "";
 
   const requestedPageToken =
@@ -66,19 +77,32 @@ export async function POST(request: NextRequest) {
 
   try {
     const sql = getSql();
-    const senderRuleMap = new Map<string, "MUTE" | "IMPORTANT">();
+    await ensureSchemaUpgrades();
+
+    // Persist the user's IANA timezone (e.g. Asia/Kolkata) so scheduled/alert routes use it accurately.
+    let userTimeZone = normalizeTimeZone(requestedTimeZone, tzOffset);
+    if (requestedTimeZone) {
+      await sql`UPDATE users SET timezone = ${requestedTimeZone}, updated_at = ${Date.now()} WHERE id = ${user.id}`;
+      userTimeZone = requestedTimeZone;
+    } else {
+      const tzRows = (await sql`SELECT timezone FROM users WHERE id = ${user.id} LIMIT 1`) as Array<{ timezone?: string }>;
+      if (isValidTimeZone(tzRows[0]?.timezone)) {
+        userTimeZone = tzRows[0]!.timezone!;
+      }
+    }
+
+    const senderRuleMap = new Map<string, "MUTE" | "IMPORTANT" | "REJECT_TRACK">();
     try {
-      await ensureSenderRulesTable();
       const rules = (await sql`
         SELECT sender_key, rule FROM sender_rules WHERE user_id = ${user.id}
       `) as Array<{ sender_key: string; rule: string }>;
       for (const r of rules) {
-        if (r.rule === "MUTE" || r.rule === "IMPORTANT") {
+        if (r.rule === "MUTE" || r.rule === "IMPORTANT" || r.rule === "REJECT_TRACK") {
           senderRuleMap.set(String(r.sender_key).toLowerCase(), r.rule);
         }
       }
     } catch {
-      // Proceed cleanly if sender_rules cannot be initialized yet.
+      // Proceed cleanly if sender_rules cannot be read yet.
     }
 
     const allAccounts = (await sql`
@@ -98,6 +122,9 @@ export async function POST(request: NextRequest) {
         scanned: 0,
         matched: 0,
         added: 0,
+        updated: 0,
+        dateChanges: 0,
+        needsReviewCount: 0,
         hasMore: false,
         nextPageToken: null,
         nextAccountIndex: 0,
@@ -114,6 +141,9 @@ export async function POST(request: NextRequest) {
         scanned: 0,
         matched: 0,
         added: 0,
+        updated: 0,
+        dateChanges: 0,
+        needsReviewCount: 0,
         hasMore: false,
         nextPageToken: null,
         nextAccountIndex: accounts.length,
@@ -128,6 +158,9 @@ export async function POST(request: NextRequest) {
     const errorCodes: string[] = [];
     let scanned = 0;
     let added = 0;
+    let updated = 0;
+    let dateChanges = 0;
+    let needsReviewCount = 0;
     let matched = 0;
     let estimatedTotal = 0;
     let nextPageToken: string | null = null;
@@ -173,40 +206,53 @@ export async function POST(request: NextRequest) {
             senderRuleMap.get(senderKey) ??
             senderRuleMap.get(senderKey.split("@")[1] ?? "") ??
             null;
-          const analyzed = analyzeEmailMessage({
-            ...msg,
-            senderRule: matchedRule
-          });
+          const analyzed = analyzeEmailMessage(
+            { ...msg, senderRule: matchedRule },
+            { timeZone: userTimeZone, tzOffsetMinutes: tzOffset, nowMillis: now }
+          );
           if (!analyzed) continue;
 
-          // Keep Work/Other only for present & future dates; keep Billing & Security for past 7 days + present & future.
           const group = getCategoryGroup(analyzed.taskCategory, analyzed.title, analyzed.subject, analyzed.sourceSentence);
-          if (!shouldKeepActiveReminder(group, analyzed.deadlineMillis, now, tzOffset)) {
+          if (!shouldKeepActiveReminder(group, analyzed.deadlineMillis, now, tzOffset, userTimeZone)) {
             continue;
           }
           matched++;
 
           const existing = (await sql`
-            SELECT id, source_deleted
+            SELECT id, status, deadline_millis, has_time, is_edited, source_deleted, needs_review, task_category, previous_deadline_millis
             FROM reminders
             WHERE user_id = ${user.id}
               AND source_type = 'EMAIL'
               AND source_id = ${account.email}
               AND external_id = ${analyzed.externalId}
             LIMIT 1
-          `) as Array<{ id: number; source_deleted: boolean }>;
+          `) as Array<{
+            id: number;
+            status: string;
+            deadline_millis: number;
+            has_time: boolean;
+            is_edited: boolean;
+            source_deleted: boolean;
+            needs_review: boolean;
+            task_category: string;
+            previous_deadline_millis: number;
+          }>;
 
           if (existing.length === 0) {
             const inserted = (await sql`
               INSERT INTO reminders (
                 user_id, source_type, source_id, external_id, title, task_category,
-                sender, subject, source_sentence, deadline_millis, custom_remind_at_millis,
-                morning_reminder_enabled, followup_check_enabled, priority, score, status,
+                sender, subject, source_sentence, deadline_millis, previous_deadline_millis,
+                deadline_changed_at, has_time, custom_remind_at_millis,
+                morning_reminder_enabled, followup_check_enabled, priority, score,
+                confidence, needs_review, review_reason, is_edited, status,
                 is_unsure, source_deleted, created_at
               ) VALUES (
                 ${user.id}, 'EMAIL', ${account.email}, ${analyzed.externalId}, ${analyzed.title}, ${analyzed.taskCategory},
                 ${analyzed.sender}, ${analyzed.subject}, ${analyzed.sourceSentence}, ${analyzed.deadlineMillis}, 0,
-                TRUE, TRUE, ${analyzed.priority}, ${analyzed.score}, 'ACTIVE',
+                0, ${analyzed.hasTime}, 0,
+                TRUE, TRUE, ${analyzed.priority}, ${analyzed.score},
+                ${analyzed.confidence}, ${analyzed.needsReview}, ${analyzed.reviewReason}, FALSE, 'ACTIVE',
                 ${analyzed.isUnsure}, ${analyzed.sourceDeleted}, ${now}
               )
               ON CONFLICT (user_id, source_type, source_id, external_id) DO NOTHING
@@ -214,25 +260,93 @@ export async function POST(request: NextRequest) {
             `) as Array<{ id: number }>;
             if (inserted.length > 0) {
               added++;
+              if (analyzed.needsReview) needsReviewCount++;
             }
-          } else if (existing[0].source_deleted !== analyzed.sourceDeleted) {
-            await sql`
-              UPDATE reminders
-              SET source_deleted = ${analyzed.sourceDeleted}
-              WHERE id = ${existing[0].id} AND user_id = ${user.id}
-            `;
+          } else {
+            const cur = existing[0];
+            if (cur.source_deleted !== analyzed.sourceDeleted) {
+              await sql`
+                UPDATE reminders
+                SET source_deleted = ${analyzed.sourceDeleted}
+                WHERE id = ${cur.id} AND user_id = ${user.id}
+              `;
+            }
+
+            // Never overwrite hand-edited, completed, or dismissed reminders.
+            if (cur.status !== "ACTIVE" || cur.is_edited) {
+              continue;
+            }
+
+            const prevDeadline = Number(cur.deadline_millis);
+            const deadlineDelta = Math.abs(analyzed.deadlineMillis - prevDeadline);
+            const significantChange = deadlineDelta > ONE_HOUR_MS;
+            const shouldRepair =
+              repairExisting ||
+              Boolean(cur.has_time) !== analyzed.hasTime ||
+              cur.task_category !== analyzed.taskCategory ||
+              Boolean(cur.needs_review) !== analyzed.needsReview;
+
+            if (significantChange && analyzed.isDeadlineChangeSignal) {
+              await sql`
+                UPDATE reminders
+                SET
+                  previous_deadline_millis = ${prevDeadline},
+                  deadline_changed_at = ${now},
+                  deadline_millis = ${analyzed.deadlineMillis},
+                  has_time = ${analyzed.hasTime},
+                  task_category = ${analyzed.taskCategory},
+                  source_sentence = ${analyzed.sourceSentence},
+                  priority = ${analyzed.priority},
+                  score = ${analyzed.score},
+                  confidence = ${analyzed.confidence},
+                  needs_review = ${analyzed.needsReview},
+                  review_reason = ${analyzed.reviewReason},
+                  is_unsure = ${analyzed.isUnsure},
+                  notified_main_at = 0,
+                  notified_followup_at = 0
+                WHERE id = ${cur.id} AND user_id = ${user.id}
+              `;
+              dateChanges++;
+              updated++;
+            } else if (shouldRepair) {
+              // Safely repair unedited reminders (e.g., old UTC-shifted 10:30 PM rows or misclassified categories).
+              await sql`
+                UPDATE reminders
+                SET
+                  deadline_millis = ${analyzed.deadlineMillis},
+                  has_time = ${analyzed.hasTime},
+                  task_category = ${analyzed.taskCategory},
+                  source_sentence = ${analyzed.sourceSentence},
+                  priority = ${analyzed.priority},
+                  score = ${analyzed.score},
+                  confidence = ${analyzed.confidence},
+                  needs_review = ${analyzed.needsReview},
+                  review_reason = ${analyzed.reviewReason},
+                  is_unsure = ${analyzed.isUnsure}
+                WHERE id = ${cur.id} AND user_id = ${user.id}
+              `;
+              updated++;
+            }
           }
         }
 
-        // Update last_sync_millis as soon as we scan any page (and refresh once finished).
-        await sql`
-          UPDATE google_accounts
-          SET last_sync_millis = ${now}, needs_reconnect = FALSE
-          WHERE id = ${account.id} AND user_id = ${user.id}
-        `;
+        // Only update last_sync_millis when ALL pages for this account finish,
+        // so stopping halfway allows cleanly resuming/re-running auto-sync.
+        if (!nextPageToken) {
+          await sql`
+            UPDATE google_accounts
+            SET last_sync_millis = ${now}, needs_reconnect = FALSE
+            WHERE id = ${account.id} AND user_id = ${user.id}
+          `;
+        } else {
+          await sql`
+            UPDATE google_accounts
+            SET needs_reconnect = FALSE
+            WHERE id = ${account.id} AND user_id = ${user.id}
+          `;
+        }
       } catch (err) {
         const code = classifyError(err);
-        // Never mark an account as needing reconnect for transient rate limits or server glitches.
         const isAuthFailure =
           code === "token_expired" ||
           code === "token_refresh_failed" ||
@@ -243,7 +357,6 @@ export async function POST(request: NextRequest) {
         }
         failedAccounts.push(account.email);
         errorCodes.push(code);
-        // Preserve cursor on transient rate limits so the client can resume right where it paused.
         if (code === "rate_limited" || code === "gmail_daily_quota") {
           nextPageToken = requestedPageToken;
           nextAccountIndex = startIdx;
@@ -259,9 +372,13 @@ export async function POST(request: NextRequest) {
     return jsonNoStore({
       ok,
       accountEmail: account.email,
+      timeZone: userTimeZone,
       scanned,
       matched,
       added,
+      updated,
+      dateChanges,
+      needsReviewCount,
       estimatedTotal,
       nextPageToken,
       nextAccountIndex,

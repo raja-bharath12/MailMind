@@ -21,6 +21,17 @@ def escapedWebClientId = googleWebClientId
         .replace('\\', '\\\\')
         .replace('"', '\\"')
 
+def apiBaseUrl = (
+        localProps.getProperty('API_BASE_URL')
+                ?: project.findProperty('API_BASE_URL')
+                ?: System.getenv('API_BASE_URL')
+                ?: ''
+).toString().trim()
+
+def escapedApiBaseUrl = apiBaseUrl
+        .replace('\\', '\\\\')
+        .replace('"', '\\"')
+
 def keystoreProps = new Properties()
 def keystorePropsFile = rootProject.file('keystore.properties')
 if (keystorePropsFile.exists()) {
@@ -44,6 +55,7 @@ android {
 
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', "\"${escapedWebClientId}\""
+        buildConfigField 'String', 'API_BASE_URL', "\"${escapedApiBaseUrl}\""
     }
 
     signingConfigs {

@@ -9,11 +9,13 @@ export type TaskCategory =
   | "IMPORTANT_WORK";
 export type SourceType = "EMAIL" | "SMS" | "MANUAL";
 export type AlertKind = "MORNING" | "DUE" | "FOLLOWUP";
+export type StudentTag = "ALL" | "ASSIGNMENTS" | "EXAMS" | "PLACEMENTS" | "HACKATHONS" | "BILLS";
 
 export interface SessionUser {
   id: string;
   email: string;
   displayName: string;
+  timezone?: string;
 }
 
 export interface ReminderDTO {
@@ -27,11 +29,18 @@ export interface ReminderDTO {
   subject: string;
   sourceSentence: string;
   deadlineMillis: number;
+  previousDeadlineMillis: number;
+  deadlineChangedAt: number;
+  hasTime: boolean;
   customRemindAtMillis: number;
   morningReminderEnabled: boolean;
   followupCheckEnabled: boolean;
   priority: Priority;
   score: number;
+  confidence: number;
+  needsReview: boolean;
+  reviewReason: string;
+  isEdited: boolean;
   status: ReminderStatus;
   completedAtMillis: number;
   notifiedMainAt: number;
@@ -53,4 +62,12 @@ export interface NotificationDTO {
   deadlineMillis: number;
   firedAtMillis: number;
   isRead: boolean;
+}
+
+export interface SenderRuleDTO {
+  id: number;
+  senderKey: string;
+  rule: "MUTE" | "IMPORTANT" | "REJECT_TRACK";
+  rejectCount: number;
+  createdAt: number;
 }

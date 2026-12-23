@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { authenticateRequest } from "@/lib/auth";
-import { getSql, isDbConfigured } from "@/lib/db";
+import { ensureSchemaUpgrades, getSql, isDbConfigured } from "@/lib/db";
 import { jsonNoStore } from "@/lib/security";
 
 export async function GET(request: NextRequest) {
@@ -12,6 +12,12 @@ export async function GET(request: NextRequest) {
     return jsonNoStore({ error: "Database not configured" }, { status: 503 });
   }
   const sql = getSql();
+  await ensureSchemaUpgrades();
+
+  const userRows = (await sql`
+    SELECT timezone, ai_consent FROM users WHERE id = ${user.id} LIMIT 1
+  `) as Array<{ timezone?: string; ai_consent?: boolean }>;
+
   const accounts = (await sql`
     SELECT id, email, display_name, color, enabled, needs_reconnect, last_sync_millis
     FROM google_accounts
@@ -26,8 +32,13 @@ export async function GET(request: NextRequest) {
     needs_reconnect: boolean;
     last_sync_millis: string | number;
   }>;
+
   return jsonNoStore({
-    user,
+    user: {
+      ...user,
+      timezone: userRows[0]?.timezone || "UTC",
+      aiConsent: Boolean(userRows[0]?.ai_consent)
+    },
     accounts: accounts.map((a) => ({
       ...a,
       id: Number(a.id),

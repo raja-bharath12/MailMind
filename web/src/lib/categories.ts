@@ -1,29 +1,65 @@
-export type CategoryGroup = "work" | "billing" | "security" | "other";
+import {
+  DAY_MS,
+  formatYmdInZone,
+  getDayIndexInZone,
+  normalizeTimeZone,
+  startOfDayInZone
+} from "./timezone";
+import type { Priority, StudentTag, TaskCategory } from "./types";
 
-export const DAY_MS = 24 * 60 * 60 * 1000;
+export { DAY_MS };
 export const BILLING_OVERDUE_WINDOW_MS = 7 * DAY_MS;
 
 const SECURITY_PATTERN =
   /\b(security alert|critical security|new sign[- ]?in|new login|unrecognized device|unusual sign[- ]?in|suspicious activity|password changed|password was changed|password reset|2[- ]?step verification|two[- ]?factor|recovery email|recovery phone|app password|account locked|account suspended|unauthorized|fraud alert|suspicious transaction|new device signed in|third[- ]?party access)\b/i;
 
-const PAYMENT_EBILL_PATTERN =
-  /\b(bill|ebill|e-bill|e bill|electricity|water bill|gas bill|broadband|wifi|billing|invoice|payment|pay now|fee|fees|emi|renewal|renew|subscription|receipt|rent|recharge|statement|premium|insurance|auto-debit|membership|due amount|plan expires|ending soon|ends soon|credit card|upi|tneb|bescom|msedcl)\b/i;
+const BILL_CORE_PATTERN =
+  /\b(bill|e-?bill|electricity|water bill|gas bill|broadband|wifi bill|billing|invoice|payment|pay now|fee|fees|emi|renewal|renew|subscription|rent|recharge|statement|premium|insurance|auto[- ]?debit|credit card|tuition|tneb|bescom|msedcl|due amount|amount due|total due)\b/i;
+
+const BILL_DUE_PHRASE_PATTERN =
+  /\b(due date|due by|due on|pay by|pay before|amount due|total due|bill due|bill generated|last date to pay|payment due|overdue|auto[- ]?debit on|renew by|renews on|billing date)\b/i;
+
+const CURRENCY_AMOUNT_PATTERN =
+  /(?:₹|rs\.?\s*|inr\s*|\$|usd\s*)\s?\d[\d,]*(?:\.\d{1,2})?/i;
 
 const DELIVERY_PATTERN =
-  /\b(delivery|out for delivery|delivered|shipment|shipped|dispatch|dispatched|courier|parcel|package|arriving today|arriving tomorrow|expected delivery|order arriving|ekart|bluedart|delhivery|dtdc|tracking|amazon|flipkart|myntra|meesho|ajio)\b/i;
+  /\b(out for delivery|arriving today|arriving tomorrow|expected delivery|order arriving|delivery scheduled|shipment|dispatched|tracking number|ekart|bluedart|delhivery|dtdc)\b/i;
 
 const BUS_BOOKING_PATTERN =
-  /\b(bus|bus booking|bus ticket|redbus|abhibus|ksrtc|tnstc|apsrtc|boarding|boarding point|departure|pnr|e-ticket|eticket|ticket confirmed|journey|travel|train|flight|seat no|check-in)\b/i;
+  /\b(bus booking|bus ticket|redbus|abhibus|ksrtc|tnstc|apsrtc|boarding point|departure|pnr|e-?ticket|ticket confirmed|seat no|boarding time|flight confirmed|train ticket|check-?in opens)\b/i;
 
 const WORK_PATTERN =
-  /\b(job|intern|internship|hiring|work|project|client|office|task|deadline|submit|submission|report|college|placement|exam|assessment|quiz|assignment|hackathon|offer|hr|coding|interview|meeting|workshop|webinar|fest|competition|contest|challenge|register|registration|apply|application)\b/i;
+  /\b(job|intern|internship|hiring|work|project|client|office|task|deadline|submit|submission|report|college|placement|exam|assessment|quiz|assignment|hackathon|offer letter|shortlisted|hr round|coding test|online test|interview|meeting|workshop|viva|lab record|midterm|final exam|register|registration|apply|application)\b/i;
 
 export function isSecurityAlertText(taskCategory: string, title: string, subject = "", sourceSentence = ""): boolean {
   if (taskCategory.toUpperCase() === "SECURITY") return true;
   return SECURITY_PATTERN.test(`${title} ${subject} ${sourceSentence}`);
 }
 
-// Alerts use a day-before advance notice for payment, e-bill, delivery, and bus/travel bookings.
+export function hasCurrencyAmount(text: string): boolean {
+  return CURRENCY_AMOUNT_PATTERN.test(text);
+}
+
+/**
+ * Strict bill detection: requires explicit bill/payment words AND either
+ * a currency amount OR a payment due-date phrase.
+ * Prevents "internship offer expires soon" from being labeled an overdue E-bill.
+ */
+export function isStrictBillText(title: string, subject = "", sourceSentence = ""): boolean {
+  const text = `${title} ${subject} ${sourceSentence}`;
+  if (!BILL_CORE_PATTERN.test(text)) return false;
+  return hasCurrencyAmount(text) || BILL_DUE_PHRASE_PATTERN.test(text);
+}
+
+export function isDeliveryAlertText(title: string, subject = "", sourceSentence = ""): boolean {
+  return DELIVERY_PATTERN.test(`${title} ${subject} ${sourceSentence}`);
+}
+
+export function isBusBookingAlertText(title: string, subject = "", sourceSentence = ""): boolean {
+  return BUS_BOOKING_PATTERN.test(`${title} ${subject} ${sourceSentence}`);
+}
+
+// Day-before advance notice applies strictly to confirmed bills, deliveries, and bus/travel bookings.
 export function isDayBeforeAlertCandidate(
   taskCategory: string,
   title: string,
@@ -31,13 +67,11 @@ export function isDayBeforeAlertCandidate(
   sourceSentence = ""
 ): boolean {
   const cat = taskCategory.toUpperCase();
-  const text = `${title} ${subject} ${sourceSentence}`;
-  return (
-    cat === "PAYMENT" ||
-    PAYMENT_EBILL_PATTERN.test(text) ||
-    DELIVERY_PATTERN.test(text) ||
-    BUS_BOOKING_PATTERN.test(text)
-  );
+  if (isSecurityAlertText(cat, title, subject, sourceSentence)) return false;
+  if (isBusBookingAlertText(title, subject, sourceSentence)) return true;
+  if (isDeliveryAlertText(title, subject, sourceSentence)) return true;
+  if (isStrictBillText(title, subject, sourceSentence)) return true;
+  return cat === "PAYMENT" && !/\b(intern|internship|job|hiring|placement|contest|discount|sale|offer)\b/i.test(`${title} ${subject}`);
 }
 
 export function getBillingSubLabel(
@@ -45,9 +79,8 @@ export function getBillingSubLabel(
   subject = "",
   sourceSentence = ""
 ): "Bus Booking" | "Delivery" | "E-bill / Payment" {
-  const text = `${title} ${subject} ${sourceSentence}`;
-  if (BUS_BOOKING_PATTERN.test(text)) return "Bus Booking";
-  if (DELIVERY_PATTERN.test(text)) return "Delivery";
+  if (isBusBookingAlertText(title, subject, sourceSentence)) return "Bus Booking";
+  if (isDeliveryAlertText(title, subject, sourceSentence)) return "Delivery";
   return "E-bill / Payment";
 }
 
@@ -71,41 +104,113 @@ export function getCategoryGroup(
   return "other";
 }
 
+export function matchesStudentTag(
+  item: { taskCategory: string; title: string; subject: string; sourceSentence: string },
+  tag: StudentTag
+): boolean {
+  if (tag === "ALL") return true;
+  const text = `${item.title} ${item.subject} ${item.sourceSentence}`.toLowerCase();
+  if (tag === "BILLS") {
+    return getCategoryGroup(item.taskCategory, item.title, item.subject, item.sourceSentence) === "billing";
+  }
+  if (tag === "ASSIGNMENTS") {
+    return /\b(assignment|lab|lab record|record|submission|submit|project report|homework|coursework)\b/.test(text);
+  }
+  if (tag === "EXAMS") {
+    return item.taskCategory === "ASSESSMENT" || /\b(exam|midterm|quiz|test|viva|hall ticket|semester|assessment)\b/.test(text);
+  }
+  if (tag === "PLACEMENTS") {
+    return item.taskCategory === "INTERVIEW" || /\b(interview|placement|intern|internship|shortlisted|hr round|coding test|online test|offer letter|drive|unstop)\b/.test(text);
+  }
+  if (tag === "HACKATHONS") {
+    return /\b(hackathon|ideathon|datathon|ctf|competition|coding challenge)\b/.test(text);
+  }
+  return true;
+}
+
 export function clampTzOffset(raw: unknown): number {
   const n = Number(raw ?? 0);
   if (!Number.isFinite(n)) return 0;
   return Math.max(-840, Math.min(840, Math.trunc(n)));
 }
 
-// getTimezoneOffset() is minutes behind UTC (e.g. -330 for IST UTC+5:30).
 export function shiftedDate(ms: number, tzOffsetMinutes: number): Date {
   return new Date(ms - tzOffsetMinutes * 60_000);
 }
 
-export function toYmdWithOffset(ms: number, tzOffsetMinutes: number): string {
+export function toYmdWithOffset(ms: number, tzOffsetMinutes: number, timeZone?: string): string {
+  if (timeZone) {
+    return formatYmdInZone(ms, normalizeTimeZone(timeZone, tzOffsetMinutes), tzOffsetMinutes);
+  }
   const d = shiftedDate(ms, tzOffsetMinutes);
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
 }
 
-export function startOfDayWithOffset(ms: number, tzOffsetMinutes: number): number {
+export function startOfDayWithOffset(ms: number, tzOffsetMinutes: number, timeZone?: string): number {
+  if (timeZone) {
+    return startOfDayInZone(ms, normalizeTimeZone(timeZone, tzOffsetMinutes), tzOffsetMinutes);
+  }
   const d = shiftedDate(ms, tzOffsetMinutes);
   const utcMidnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
   return utcMidnight + tzOffsetMinutes * 60_000;
 }
 
+export function getDayPartsCompat(ms: number, tzOffsetMinutes: number, timeZone?: string): { day: number; monthIndex: number } {
+  if (timeZone) {
+    return getDayIndexInZone(ms, normalizeTimeZone(timeZone, tzOffsetMinutes), tzOffsetMinutes);
+  }
+  const d = shiftedDate(ms, tzOffsetMinutes);
+  return { day: d.getUTCDate(), monthIndex: d.getUTCMonth() };
+}
+
 /**
- * Retention policy:
- * - Security Alerts: keep recent 7 days + today (high urgency even without a due date).
- * - Billing / E-bill / Delivery / Bus booking: keep present, future, and up to 7 days past due (with daily overdue alerts).
- * - Work / Other (events, assessments, interviews, etc.): keep present and future only.
+ * Recalculates urgency dynamically relative to "now" so priorities rise automatically
+ * as deadlines approach instead of staying frozen at sync time.
  */
+export function computeDynamicPriority(
+  deadlineMillis: number,
+  nowMillis: number,
+  options: {
+    taskCategory?: string;
+    baseBoost?: number;
+    timeZone?: string;
+    tzOffsetMinutes?: number;
+  } = {}
+): { score: number; priority: Priority } {
+  if (options.taskCategory === "SECURITY") {
+    return { score: 98, priority: "HIGH" };
+  }
+  const remaining = deadlineMillis - nowMillis;
+  const boost = Math.max(0, Math.min(25, Math.trunc(options.baseBoost ?? 0)));
+  const tzOffset = options.tzOffsetMinutes ?? 0;
+  const todayStart = startOfDayWithOffset(nowMillis, tzOffset, options.timeZone);
+  const isOverdue = remaining < 0 || deadlineMillis < todayStart;
+
+  if (isOverdue) {
+    const score = Math.min(100, 85 + boost);
+    return { score, priority: "HIGH" };
+  }
+  const urgency =
+    remaining <= DAY_MS ? 65
+      : remaining <= 2 * DAY_MS ? 50
+        : remaining <= 4 * DAY_MS ? 38
+          : remaining <= 7 * DAY_MS ? 26
+            : 12;
+  const score = Math.min(100, Math.max(0, urgency + boost));
+  const priority: Priority = score >= 70 ? "HIGH" : score >= 40 ? "MEDIUM" : "LOW";
+  return { score, priority };
+}
+
+export type CategoryGroup = "work" | "billing" | "security" | "other";
+
 export function shouldKeepActiveReminder(
   group: CategoryGroup,
   deadlineMillis: number,
   nowMillis: number,
-  tzOffsetMinutes = 0
+  tzOffsetMinutes = 0,
+  timeZone?: string
 ): boolean {
-  const todayStart = startOfDayWithOffset(nowMillis, tzOffsetMinutes);
+  const todayStart = startOfDayWithOffset(nowMillis, tzOffsetMinutes, timeZone);
   if (group === "billing" || group === "security") {
     return deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS;
   }
@@ -115,10 +220,11 @@ export function shouldKeepActiveReminder(
 export function getBillingDaysOverdue(
   deadlineMillis: number,
   nowMillis: number,
-  tzOffsetMinutes = 0
+  tzOffsetMinutes = 0,
+  timeZone?: string
 ): number {
-  const todayStart = startOfDayWithOffset(nowMillis, tzOffsetMinutes);
-  const dueDayStart = startOfDayWithOffset(deadlineMillis, tzOffsetMinutes);
+  const todayStart = startOfDayWithOffset(nowMillis, tzOffsetMinutes, timeZone);
+  const dueDayStart = startOfDayWithOffset(deadlineMillis, tzOffsetMinutes, timeZone);
   if (dueDayStart >= todayStart) return 0;
   return Math.max(1, Math.round((todayStart - dueDayStart) / DAY_MS));
 }
@@ -129,22 +235,18 @@ export function shouldShowInAlerts(
   subject: string,
   deadlineMillis: number,
   nowMillis: number,
-  tzOffsetMinutes = 0
+  tzOffsetMinutes = 0,
+  timeZone?: string
 ): boolean {
-  const todayStart = startOfDayWithOffset(nowMillis, tzOffsetMinutes);
-  const todayYmd = toYmdWithOffset(nowMillis, tzOffsetMinutes);
-  const tomorrowYmd = toYmdWithOffset(todayStart + DAY_MS, tzOffsetMinutes);
-  const dueYmd = toYmdWithOffset(deadlineMillis, tzOffsetMinutes);
+  const todayStart = startOfDayWithOffset(nowMillis, tzOffsetMinutes, timeZone);
+  const todayYmd = toYmdWithOffset(nowMillis, tzOffsetMinutes, timeZone);
+  const tomorrowYmd = toYmdWithOffset(todayStart + DAY_MS, tzOffsetMinutes, timeZone);
+  const dueYmd = toYmdWithOffset(deadlineMillis, tzOffsetMinutes, timeZone);
 
-  // 1. Always show recent security warnings (last 7 days + today).
   if (isSecurityAlertText(taskCategory, title, subject, "")) {
     return deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS;
   }
-
-  // 2. Always show current-date due mail.
   if (dueYmd === todayYmd) return true;
-
-  // 3. Show day-before (tomorrow) and up to 7-day overdue items for payment, e-bill, delivery, and bus booking.
   if (isDayBeforeAlertCandidate(taskCategory, title, subject, "")) {
     if (dueYmd === tomorrowYmd) return true;
     if (deadlineMillis < todayStart && deadlineMillis >= todayStart - BILLING_OVERDUE_WINDOW_MS) {
@@ -154,8 +256,8 @@ export function shouldShowInAlerts(
   return false;
 }
 
-function extractAmount(text: string): string | null {
-  const m = text.match(/(?:₹|rs\.?\s*|inr\s*|\$|usd\s*)\s?\d[\d,]*(?:\.\d{1,2})?/i);
+export function extractAmount(text: string): string | null {
+  const m = text.match(CURRENCY_AMOUNT_PATTERN);
   return m ? m[0].replace(/\s+/g, " ").trim() : null;
 }
 
@@ -173,9 +275,10 @@ function extractBrand(text: string): string | null {
     [/\bapsrtc\b/i, "APSRTC"],
     [/\btneb\b/i, "TNEB"],
     [/\bbescom\b/i, "BESCOM"],
+    [/\bunstop\b/i, "Unstop"],
     [/\bgoogle\b/i, "Google"],
     [/\bgithub\b/i, "GitHub"],
-    [/\bchatgpt|openai\b/i, "OpenAI"]
+    [/\bopenai|chatgpt\b/i, "OpenAI"]
   ];
   for (const [re, name] of brands) {
     if (re.test(text)) return name;
@@ -199,17 +302,13 @@ export function buildActionSummary(
   }
   if (group === "billing") {
     const sub = getBillingSubLabel(title, "", sourceSentence);
-    if (sub === "Bus Booking") {
-      return `Bus / travel ticket${brand ? ` · ${brand}` : ""}`;
-    }
-    if (sub === "Delivery") {
-      return `Check delivery${brand ? ` · ${brand}` : ""}${amount ? ` (${amount})` : ""}`;
-    }
-    return `${amount ? `Pay ${amount}` : "Payment / E-bill due"}${brand ? ` · ${brand}` : ""}`;
+    if (sub === "Bus Booking") return `Bus / travel ticket${brand ? ` · ${brand}` : ""}`;
+    if (sub === "Delivery") return `Check delivery${brand ? ` · ${brand}` : ""}${amount ? ` (${amount})` : ""}`;
+    return `${amount ? amount : "Payment due"}${brand ? ` · ${brand}` : ""}`;
   }
-  if (taskCategory === "INTERVIEW") return "Prepare & attend interview";
-  if (taskCategory === "ASSESSMENT") return "Complete assessment / exam";
-  if (taskCategory === "MEETING") return "Join scheduled meeting";
+  if (taskCategory === "INTERVIEW") return `Interview${brand ? ` · ${brand}` : ""}`;
+  if (taskCategory === "ASSESSMENT") return `Assessment / exam${brand ? ` · ${brand}` : ""}`;
+  if (taskCategory === "MEETING") return "Scheduled meeting";
   return "";
 }
 

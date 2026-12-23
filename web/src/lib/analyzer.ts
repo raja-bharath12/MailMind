@@ -1,33 +1,44 @@
-import { isDayBeforeAlertCandidate, isSecurityAlertText } from "./categories";
+import {
+  computeDynamicPriority,
+  isBusBookingAlertText,
+  isDeliveryAlertText,
+  isSecurityAlertText,
+  isStrictBillText
+} from "./categories";
+import {
+  addDaysToYmd,
+  DAY_MS,
+  getZonedParts,
+  normalizeTimeZone,
+  zonedDateTimeToUtcMillis
+} from "./timezone";
 import type { Priority, TaskCategory } from "./types";
 
-const STRONG_KEYWORDS = [
-  "urgent", "deadline", "last date", "due date", "due by", "submit", "submission",
-  "interview", "exam", "viva", "assessment", "quiz", "payment", "pay now", "invoice", "emi",
-  "renewal", "expires", "expiring", "overdue", "hall ticket", "fee reminder",
-  "bill due", "ebill", "e-bill", "electricity bill", "water bill", "gas bill", "broadband",
-  "out for delivery", "arriving today", "arriving tomorrow", "expected delivery",
-  "bus booking", "bus ticket", "boarding point", "e-ticket", "eticket", "pnr",
-  "action required", "valid till", "valid until", "shortlisted",
-  "coding test", "online test", "round 1", "round 2"
-];
+const ACTION_PHRASE_PATTERN =
+  /\b(submit(?:ted|ting)?\s+(?:by|before|on|till|until)|submission\s+(?:deadline|due|closes?|by|before|on)|pay\s+(?:by|before|on|now|within)|payment\s+(?:due|by|before)|register\s+(?:by|before|on|now|till)|registration\s+(?:closes?|ends?|deadline|due|by)|apply\s+(?:by|before|on|now|till)|applications?\s+(?:close|deadline|due)|last\s+date(?:\s+to\s+\w+)?|due\s+(?:date|by|on|before|today|tomorrow)|deadline(?:\s+is|\s*:)?|amount\s+due|total\s+due|bill\s+due|exam\s+(?:is\s+)?(?:on|at|scheduled)|viva\s+(?:is\s+)?(?:on|at|scheduled)|interview\s+(?:is\s+)?(?:on|at|scheduled)|scheduled\s+(?:for|on|at)|meeting\s+(?:is\s+)?(?:on|at|scheduled)|postponed\s+to|extended\s+(?:to|till|until)|rescheduled\s+(?:to|for|on)|renews?\s+on|renew\s+by|expires?\s+on|valid\s+(?:till|until)|out\s+for\s+delivery|arriving\s+(?:today|tomorrow|on)|expected\s+delivery|boarding\s+(?:at|time)|departure\s+(?:at|time)|complete\s+(?:by|before|on)|upload\s+(?:by|before|on)|confirm\s+(?:by|before|on)|rsvp\s+(?:by|before))\b/i;
 
-const WEAK_KEYWORDS = [
-  "due", "meeting", "register", "registration", "appointment", "reminder",
-  "schedule", "confirm", "delivery", "delivered", "shipment", "shipped", "parcel",
-  "courier", "bus", "redbus", "abhibus", "boarding", "departure", "journey", "bill",
-  "recharge", "statement", "receipt", "assignment", "notice", "apply",
-  "application", "slot", "hackathon", "workshop", "webinar", "session",
-  "event", "task", "test", "fee", "before", "expires on", "closing soon"
-];
+const WEAK_ACTION_PATTERN =
+  /\b(due|submit|deadline|register|apply|interview|exam|viva|assessment|quiz|assignment|meeting|appointment|payment|bill|invoice|renewal|delivery|boarding|departure|pnr|ticket|confirm|hackathon|hall ticket)\b/i;
 
-const PROMO_NOISE_PATTERN =
-  /(\b\d{1,2}%\s*off\b|\bflat discount\b|\bflash sale\b|\bclearance sale\b|\byour shot at\b|\bwin\s*\$|\bgiveaway\b|\bsweepstakes\b|\bintroducing\b|\bnew feature\b|\bproduct update\b|\b2\.0 is here\b|\bwebinar replay\b|\bupgrade now\b|\brefer a friend\b|\blimited[- ]time deal\b|\bblack friday\b|\bcyber monday\b|\bweekly digest\b|\bnewsletter\b|\bspecial offer\b|\bexclusive deal\b)/i;
+const FUTURE_INTENT_PATTERN =
+  /\b(next\s+year|upcoming|will\s+be\s+held|scheduled|renew|expires?|register|apply|submit|last\s+date|deadline|due\s+(?:by|on|date)|extended|postponed|rescheduled)\b/i;
+
+const NEWSLETTER_DIGEST_PATTERN =
+  /\b(newsletter|weekly\s+digest|daily\s+digest|monthly\s+digest|\bdigest\b|roundup|edition\s*#?\d+|issue\s*#?\d+|curated|this\s+week\s+in|top\s+stories|top\s+questions|recommended\s+for\s+you|what\s+we(?:'|’)re\s+reading|blog\s+post|changelog|release\s+notes|product\s+update|introducing\b|new\s+feature|2\.0\s+is\s+here|webinar\s+replay|read\s+more|view\s+in\s+browser|quora\s+digest|medium\s+daily|substack)\b/i;
+
+const PROMO_OFFER_PATTERN =
+  /\b(\d{1,2}%\s*off|flat\s+discount|student\s+discount|discount\s+offer|special\s+offer|exclusive\s+deal|exclusive\s+offer|limited[- ]time\s+(?:offer|deal)|flash\s+sale|clearance\s+sale|black\s+friday|cyber\s+monday|save\s+\d+%?|save\s+(?:₹|rs\.?|\$)\s*\d+|upgrade\s+now|get\s+pro|refer\s+a\s+friend|giveaway|sweepstakes|win\s+(?:₹|rs\.?|\$|up\s+to)|your\s+shot\s+at|contest|promo\s+code|coupon\s+code|use\s+code|claim\s+your|student\s+offer|free\s+trial\s+offer|shop\s+now)\b/i;
+
+const STRONG_PERSONAL_PROOF_PATTERN =
+  /\b(your\s+interview|interview\s+(?:is\s+)?scheduled|you\s+(?:have\s+been|are)\s+shortlisted|shortlisted\s+for|offer\s+letter|hall\s+ticket|admit\s+card|submit\s+your|your\s+assignment|your\s+assessment|exam\s+schedule|viva\s+schedule|round\s+[12]\s+scheduled|pnr\s*[:#]?\s*[a-z0-9]{5,}|ticket\s+confirmed|boarding\s+point|out\s+for\s+delivery|order\s+(?:is\s+)?arriving|expected\s+delivery|tracking\s*(?:id|number))\b/i;
+
+const DEADLINE_CHANGE_PATTERN =
+  /\b(extended|postponed|rescheduled|preponed|revised\s+(?:date|deadline|schedule)|new\s+(?:date|deadline)|updated\s+(?:date|deadline|schedule)|moved\s+(?:from|to)|pushed\s+(?:back|to))\b/i;
 
 const MONTH_INDEX: Record<string, number> = {
-  jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2, apr: 3, april: 3,
-  may: 4, jun: 5, june: 5, jul: 6, july: 6, aug: 7, august: 7,
-  sep: 8, sept: 8, september: 8, oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
 };
 
 const WEEKDAY_INDEX: Record<string, number> = {
@@ -35,16 +46,61 @@ const WEEKDAY_INDEX: Record<string, number> = {
   wednesday: 3, wed: 3, thursday: 4, thu: 4, friday: 5, fri: 5, saturday: 6, sat: 6
 };
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const MONTH_NAMES = "(?:jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)";
+
+export const CONFIDENCE_AUTO_THRESHOLD = 65;
+export const CONFIDENCE_REVIEW_THRESHOLD = 35;
+
+export interface AnalyzeContext {
+  timeZone?: string;
+  tzOffsetMinutes?: number;
+  nowMillis?: number;
+}
+
+export interface AnalyzedReminder {
+  externalId: string;
+  title: string;
+  taskCategory: TaskCategory;
+  sender: string;
+  subject: string;
+  sourceSentence: string;
+  deadlineMillis: number;
+  hasTime: boolean;
+  priority: Priority;
+  score: number;
+  confidence: number;
+  needsReview: boolean;
+  reviewReason: string;
+  isUnsure: boolean;
+  sourceDeleted: boolean;
+  isDeadlineChangeSignal: boolean;
+}
+
+export interface ExtractedDeadline {
+  deadlineMillis: number;
+  hasTime: boolean;
+  sourceSentence: string;
+  dateMatchText: string;
+  isUnsure: boolean;
+  hasActionPhrase: boolean;
+  hasWeakAction: boolean;
+  isAmbiguousNumeric: boolean;
+}
 
 export function classifyTaskCategory(title: string, body: string): TaskCategory {
   if (isSecurityAlertText("", title, "", body)) return "SECURITY";
+  if (isBusBookingAlertText(title, "", body) || isDeliveryAlertText(title, "", body)) return "PAYMENT";
+  if (isStrictBillText(title, "", body)) return "PAYMENT";
   const text = `${title} ${body}`.toLowerCase();
-  if (/\b(fee|fees|payment|pay now|invoice|emi|bill|ebill|e-bill|electricity|water bill|gas bill|broadband|wifi|billing|renewal|renew|tuition|overdue|expires|subscription|ends soon|ending soon|receipt|statement|premium|recharge|rent|auto-debit|membership|insurance|delivery|out for delivery|delivered|shipment|shipped|dispatch|courier|parcel|package|arriving today|arriving tomorrow|expected delivery|bus|bus booking|bus ticket|redbus|abhibus|ksrtc|tnstc|apsrtc|boarding|departure|pnr|e-ticket|eticket|journey)\b/.test(text)) return "PAYMENT";
-  if (/\b(interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted|hiring|intern|internship)\b/.test(text)) return "INTERVIEW";
-  if (/\b(assessment|quiz|exam|assignment|hall ticket|hackathon|coding test|online test|midterm|final exam)\b/.test(text)) return "ASSESSMENT";
-  if (/\b(meeting|appointment|demo|webinar|standup|workshop)\b/.test(text)) return "MEETING";
+  if (/\b(interview|hr round|screening|placement drive|viva|round 1|round 2|shortlisted|offer letter|intern|internship)\b/.test(text)) {
+    return "INTERVIEW";
+  }
+  if (/\b(assessment|quiz|exam|assignment|lab record|hall ticket|admit card|hackathon|coding test|online test|midterm|final exam)\b/.test(text)) {
+    return "ASSESSMENT";
+  }
+  if (/\b(meeting|appointment|demo|standup|workshop|project review)\b/.test(text)) {
+    return "MEETING";
+  }
   return "IMPORTANT_WORK";
 }
 
@@ -52,8 +108,9 @@ export function categoryLabel(category: TaskCategory): string {
   switch (category) {
     case "ASSESSMENT": return "Assessment";
     case "INTERVIEW": return "Interview";
-    case "PAYMENT": return "Payment";
+    case "PAYMENT": return "Billing";
     case "MEETING": return "Meeting";
+    case "SECURITY": return "Security Alert";
     default: return "Important Work";
   }
 }
@@ -70,10 +127,14 @@ export function buildFollowupQuestion(category: TaskCategory, title: string): st
   return `Have you completed this important task: "${title}"?`;
 }
 
+export function isDeadlineExtensionText(text: string): boolean {
+  return DEADLINE_CHANGE_PATTERN.test(text);
+}
+
 export function scoreKeywords(subject: string, body: string): number {
-  const combined = `${subject} ${body}`.toLowerCase();
-  if (STRONG_KEYWORDS.some((k) => combined.includes(k))) return 25;
-  if (WEAK_KEYWORDS.some((k) => combined.includes(k))) return 10;
+  const combined = `${subject} ${body}`;
+  if (ACTION_PHRASE_PATTERN.test(combined)) return 25;
+  if (WEAK_ACTION_PATTERN.test(combined)) return 10;
   return 0;
 }
 
@@ -83,14 +144,12 @@ export function computePriority(
   senderScore: number,
   keywordScore: number
 ): { score: number; priority: Priority } {
-  const remaining = deadlineMillis - nowMillis;
-  const deadlineScore = remaining <= DAY_MS ? 50 : remaining <= 3 * DAY_MS ? 35 : remaining <= 7 * DAY_MS ? 20 : 5;
-  const total = Math.max(0, deadlineScore + Math.min(25, Math.max(0, senderScore)) + Math.min(25, Math.max(0, keywordScore)));
-  const priority: Priority = total >= 70 ? "HIGH" : total >= 40 ? "MEDIUM" : "LOW";
-  return { score: total, priority };
+  return computeDynamicPriority(deadlineMillis, nowMillis, {
+    baseBoost: Math.round((Math.min(25, Math.max(0, senderScore)) + Math.min(25, Math.max(0, keywordScore))) / 2)
+  });
 }
 
-function parseTimeHint(sentence: string): { hour: number; minute: number; inferred: boolean } {
+function parseTimeHint(sentence: string): { hour: number; minute: number; hasTime: boolean } {
   const m = sentence.match(/\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b/i);
   if (m) {
     let hour = Number(m[1]);
@@ -98,111 +157,186 @@ function parseTimeHint(sentence: string): { hour: number; minute: number; inferr
     const ampm = m[3].toLowerCase();
     if (ampm === "pm" && hour < 12) hour += 12;
     if (ampm === "am" && hour === 12) hour = 0;
-    return { hour, minute, inferred: false };
+    return { hour, minute, hasTime: true };
   }
   const m24 = sentence.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
   if (m24) {
-    return { hour: Number(m24[1]), minute: Number(m24[2]), inferred: false };
+    return { hour: Number(m24[1]), minute: Number(m24[2]), hasTime: true };
   }
-  return { hour: 17, minute: 0, inferred: true };
+  if (/\bby\s+eod\b|\bend\s+of\s+(?:the\s+)?day\b|\btonight\b|\bmidnight\b/i.test(sentence)) {
+    return { hour: 23, minute: 59, hasTime: false };
+  }
+  // When no explicit time is written, anchor to end-of-day in the user's timezone
+  // and mark hasTime = false so the UI displays the date only (never a fake 10:30 PM / 5:00 PM).
+  return { hour: 23, minute: 59, hasTime: false };
 }
 
-function buildRolloverDate(
+function buildLocalDateMillis(
   year: number,
-  monthIndex: number,
+  month: number,
   day: number,
   hour: number,
   minute: number,
   hasExplicitYear: boolean,
-  anchorMillis: number
+  anchorMillis: number,
+  sentence: string,
+  timeZone: string,
+  tzOffsetMinutes: number
 ): number | null {
-  if (monthIndex < 0 || monthIndex > 11 || day < 1 || day > 31) return null;
-  const d = new Date(year, monthIndex, day, hour, minute, 0, 0);
-  if (d.getMonth() !== monthIndex || d.getDate() !== day) return null;
-  if (!hasExplicitYear && d.getTime() < anchorMillis - 7 * DAY_MS) {
-    d.setFullYear(d.getFullYear() + 1);
+  let targetYear = year;
+  let millis = zonedDateTimeToUtcMillis(targetYear, month, day, hour, minute, timeZone, tzOffsetMinutes);
+  if (millis === null) return null;
+
+  if (!hasExplicitYear && millis < anchorMillis - 7 * DAY_MS) {
+    const anchorParts = getZonedParts(anchorMillis, timeZone);
+    const isNearYearBoundary = anchorParts.month === 12 && month === 1;
+    const hasFutureWording = FUTURE_INTENT_PATTERN.test(sentence);
+    if (isNearYearBoundary || hasFutureWording) {
+      targetYear += 1;
+      millis = zonedDateTimeToUtcMillis(targetYear, month, day, hour, minute, timeZone, tzOffsetMinutes);
+    }
   }
-  return d.getTime();
+  return millis;
 }
 
-function parseDateInSentence(sentence: string, anchorMillis: number): { deadlineMillis: number; isUnsure: boolean } | null {
+function parseDateInSentence(
+  sentence: string,
+  anchorMillis: number,
+  timeZone: string,
+  tzOffsetMinutes: number
+): {
+  deadlineMillis: number;
+  hasTime: boolean;
+  dateMatchText: string;
+  isAmbiguousNumeric: boolean;
+} | null {
   const lower = sentence.toLowerCase();
-  const anchor = new Date(anchorMillis);
-  const { hour, minute, inferred } = parseTimeHint(sentence);
+  const anchorParts = getZonedParts(anchorMillis, timeZone);
+  const { hour, minute, hasTime } = parseTimeHint(sentence);
 
-  if (/\btoday\b|\btonight\b|\bby eod\b/.test(lower)) {
-    const d = new Date(anchor);
-    d.setHours(hour, minute, 0, 0);
-    return { deadlineMillis: d.getTime(), isUnsure: inferred };
-  }
-  if (/\btomorrow\b/.test(lower)) {
-    const d = new Date(anchor);
-    d.setDate(d.getDate() + 1);
-    d.setHours(hour, minute, 0, 0);
-    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+  const todayMatch = lower.match(/\b(today|tonight|by eod|end of (?:the )?day)\b/);
+  if (todayMatch) {
+    const millis = zonedDateTimeToUtcMillis(
+      anchorParts.year,
+      anchorParts.month,
+      anchorParts.day,
+      hour,
+      minute,
+      timeZone,
+      tzOffsetMinutes
+    );
+    if (millis !== null) {
+      return { deadlineMillis: millis, hasTime, dateMatchText: todayMatch[0], isAmbiguousNumeric: false };
+    }
   }
 
-  const weekdayMatch = lower.match(/\b(?:next|this|on|by)\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/);
+  const tomorrowMatch = lower.match(/\btomorrow\b/);
+  if (tomorrowMatch) {
+    const next = addDaysToYmd(anchorParts.year, anchorParts.month, anchorParts.day, 1);
+    const millis = zonedDateTimeToUtcMillis(next.year, next.month, next.day, hour, minute, timeZone, tzOffsetMinutes);
+    if (millis !== null) {
+      return { deadlineMillis: millis, hasTime, dateMatchText: tomorrowMatch[0], isAmbiguousNumeric: false };
+    }
+  }
+
+  const weekdayMatch = lower.match(
+    /\b(?:next|this|on|by|before)\s+(sunday|sun|monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat)\b/
+  );
   if (weekdayMatch) {
     const targetDow = WEEKDAY_INDEX[weekdayMatch[1]];
-    const d = new Date(anchor);
-    let diff = (targetDow - d.getDay() + 7) % 7;
+    let diff = (targetDow - anchorParts.weekday + 7) % 7;
     if (diff === 0) diff = 7;
-    d.setDate(d.getDate() + diff);
-    d.setHours(hour, minute, 0, 0);
-    return { deadlineMillis: d.getTime(), isUnsure: inferred };
+    const next = addDaysToYmd(anchorParts.year, anchorParts.month, anchorParts.day, diff);
+    const millis = zonedDateTimeToUtcMillis(next.year, next.month, next.day, hour, minute, timeZone, tzOffsetMinutes);
+    if (millis !== null) {
+      return { deadlineMillis: millis, hasTime, dateMatchText: weekdayMatch[0], isAmbiguousNumeric: false };
+    }
   }
 
   // ISO yyyy-mm-dd
   const iso = sentence.match(/\b(20\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])\b/);
   if (iso) {
-    const millis = buildRolloverDate(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]), hour, minute, true, anchorMillis);
-    if (millis !== null) return { deadlineMillis: millis, isUnsure: inferred };
+    const millis = buildLocalDateMillis(
+      Number(iso[1]),
+      Number(iso[2]),
+      Number(iso[3]),
+      hour,
+      minute,
+      true,
+      anchorMillis,
+      sentence,
+      timeZone,
+      tzOffsetMinutes
+    );
+    if (millis !== null) {
+      return { deadlineMillis: millis, hasTime, dateMatchText: iso[0], isAmbiguousNumeric: false };
+    }
   }
 
-  // DD/MM(/YYYY), DD-MM(/YYYY), or DD.MM(/YYYY)
+  // Numeric DD/MM(/YYYY), DD-MM(/YYYY), or DD.MM(/YYYY)
   const numeric = sentence.match(/\b(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])(?:[\/.\-](\d{2,4}))?\b/);
   if (numeric) {
     const first = Number(numeric[1]);
     const second = Number(numeric[2]);
     const hasYear = Boolean(numeric[3]);
-    const yearRaw = numeric[3] ? Number(numeric[3]) : anchor.getFullYear();
+    const yearRaw = numeric[3] ? Number(numeric[3]) : anchorParts.year;
     const year = yearRaw < 100 ? 2000 + yearRaw : yearRaw;
-    const millis = buildRolloverDate(year, second - 1, first, hour, minute, hasYear, anchorMillis);
+    const millis = buildLocalDateMillis(
+      year,
+      second,
+      first,
+      hour,
+      minute,
+      hasYear,
+      anchorMillis,
+      sentence,
+      timeZone,
+      tzOffsetMinutes
+    );
     if (millis !== null) {
       const ambiguous = first <= 12 && second <= 12 && first !== second;
-      return { deadlineMillis: millis, isUnsure: ambiguous || inferred };
+      return { deadlineMillis: millis, hasTime, dateMatchText: numeric[0], isAmbiguousNumeric: ambiguous };
     }
   }
 
-  // Month name + day (e.g. "Dec 28", "Dec 28th, 2026")
-  const md = lower.match(new RegExp(`\\b(${MONTH_NAMES})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?\\b`));
+  // Month name + day (e.g. "Dec 28", "December 28th, 2026")
+  const md = sentence.match(new RegExp(`\\b(${MONTH_NAMES})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?\\b`, "i"));
   if (md) {
-    const millis = buildRolloverDate(
-      md[3] ? Number(md[3]) : anchor.getFullYear(),
-      MONTH_INDEX[md[1]],
+    const millis = buildLocalDateMillis(
+      md[3] ? Number(md[3]) : anchorParts.year,
+      MONTH_INDEX[md[1].toLowerCase()],
       Number(md[2]),
       hour,
       minute,
       Boolean(md[3]),
-      anchorMillis
+      anchorMillis,
+      sentence,
+      timeZone,
+      tzOffsetMinutes
     );
-    if (millis !== null) return { deadlineMillis: millis, isUnsure: inferred };
+    if (millis !== null) {
+      return { deadlineMillis: millis, hasTime, dateMatchText: md[0], isAmbiguousNumeric: false };
+    }
   }
 
   // Day + Month name (e.g. "28 Dec", "28th December 2026")
-  const dm = lower.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_NAMES})(?:,?\\s+(20\\d{2}))?\\b`));
+  const dm = sentence.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_NAMES})(?:,?\\s+(20\\d{2}))?\\b`, "i"));
   if (dm) {
-    const millis = buildRolloverDate(
-      dm[3] ? Number(dm[3]) : anchor.getFullYear(),
-      MONTH_INDEX[dm[2]],
+    const millis = buildLocalDateMillis(
+      dm[3] ? Number(dm[3]) : anchorParts.year,
+      MONTH_INDEX[dm[2].toLowerCase()],
       Number(dm[1]),
       hour,
       minute,
       Boolean(dm[3]),
-      anchorMillis
+      anchorMillis,
+      sentence,
+      timeZone,
+      tzOffsetMinutes
     );
-    if (millis !== null) return { deadlineMillis: millis, isUnsure: inferred };
+    if (millis !== null) {
+      return { deadlineMillis: millis, hasTime, dateMatchText: dm[0], isAmbiguousNumeric: false };
+    }
   }
 
   return null;
@@ -211,28 +345,48 @@ function parseDateInSentence(sentence: string, anchorMillis: number): { deadline
 export function extractDeadline(
   subject: string,
   body: string,
-  referenceMillis: number
-): { deadlineMillis: number; sourceSentence: string; isUnsure: boolean } | null {
-  const anchor = referenceMillis > 0 ? referenceMillis : Date.now();
+  referenceMillis: number,
+  context: AnalyzeContext = {}
+): ExtractedDeadline | null {
+  const anchor = referenceMillis > 0 ? referenceMillis : (context.nowMillis ?? Date.now());
+  const tzOffset = context.tzOffsetMinutes ?? 0;
+  const timeZone = normalizeTimeZone(context.timeZone, tzOffset);
   const candidates = [subject, ...body.split(/(?<=[.!?\n])\s+/)];
-  let fallback: { deadlineMillis: number; sourceSentence: string; isUnsure: boolean } | null = null;
+  let bestActionFallback: ExtractedDeadline | null = null;
+  let weakFallback: ExtractedDeadline | null = null;
 
   for (const raw of candidates) {
     const sentence = raw.replace(/\s+/g, " ").trim();
     if (sentence.length < 4) continue;
-    const parsed = parseDateInSentence(sentence, anchor);
+    const parsed = parseDateInSentence(sentence, anchor, timeZone, tzOffset);
     if (!parsed) continue;
     const delta = parsed.deadlineMillis - anchor;
     if (delta < -14 * DAY_MS || delta > 365 * DAY_MS) continue;
-    const trimmed = sentence.length > 180 ? `${sentence.slice(0, 179).trim()}…` : sentence;
-    if (scoreKeywords(sentence, "") > 0) {
-      return { deadlineMillis: parsed.deadlineMillis, sourceSentence: trimmed, isUnsure: parsed.isUnsure };
+
+    const trimmed = sentence.length > 200 ? `${sentence.slice(0, 199).trim()}…` : sentence;
+    const hasActionPhrase = ACTION_PHRASE_PATTERN.test(sentence);
+    const hasWeakAction = hasActionPhrase || WEAK_ACTION_PATTERN.test(sentence);
+    const result: ExtractedDeadline = {
+      deadlineMillis: parsed.deadlineMillis,
+      hasTime: parsed.hasTime,
+      sourceSentence: trimmed,
+      dateMatchText: parsed.dateMatchText,
+      isUnsure: parsed.isAmbiguousNumeric || !hasActionPhrase,
+      hasActionPhrase,
+      hasWeakAction,
+      isAmbiguousNumeric: parsed.isAmbiguousNumeric
+    };
+
+    if (hasActionPhrase) {
+      return result;
     }
-    if (!fallback) {
-      fallback = { deadlineMillis: parsed.deadlineMillis, sourceSentence: trimmed, isUnsure: parsed.isUnsure };
+    if (hasWeakAction && !bestActionFallback) {
+      bestActionFallback = result;
+    } else if (!weakFallback) {
+      weakFallback = result;
     }
   }
-  return fallback;
+  return bestActionFallback ?? weakFallback;
 }
 
 export function looksLikeOtp(text: string): boolean {
@@ -242,11 +396,80 @@ export function looksLikeOtp(text: string): boolean {
   return /\b\d{4,8}\b/.test(text) && /\b(code|pin|verify|login)\b/i.test(text);
 }
 
-export function isHighValueEmail(subject: string, body: string): boolean {
-  const combined = `${subject} ${body}`;
-  if (isSecurityAlertText("", subject, subject, body)) return true;
-  if (isDayBeforeAlertCandidate("", subject, subject, body)) return true;
-  return /\b(interview|shortlisted|offer letter|hall ticket|assessment|coding test|online test|exam|assignment|placement drive|viva)\b/i.test(combined);
+/**
+ * Redacts OTPs, phone numbers, and long numeric IDs before any text is sent to an optional AI model.
+ */
+export function redactPotentialOtps(text: string): string {
+  return text
+    // Formatted phone numbers with country prefix or separators (e.g. +91 98765-43210, (555) 123-4567)
+    .replace(/(?:\+\d{1,3}[\s.-]+|\(\d{3,5}\)[\s.-]*)(?:\d[\s.-]?){7,13}\d\b|\b\d{3,5}[\s.-]\d{3,5}[\s.-]?\d{2,5}\b/g, (m) => {
+      const digits = m.replace(/\D/g, "");
+      return digits.length >= 10 ? "[PHONE]" : m;
+    })
+    // Long contiguous numeric IDs / account numbers (9+ digits)
+    .replace(/\b\d{9,}\b/g, "[ID]")
+    // OTP / PIN / short verification codes (4-8 digits)
+    .replace(/\b\d{4,8}\b/g, "[REDACTED]");
+}
+
+export function redactSensitiveText(text: string): string {
+  return redactPotentialOtps(text);
+}
+
+export function hasStrongPersonalProof(subject: string, body: string, sourceSentence = ""): boolean {
+  const scope = `${subject} ${sourceSentence} ${body.slice(0, 600)}`;
+  if (isSecurityAlertText("", subject, subject, scope)) return true;
+  if (isStrictBillText(subject, subject, scope)) return true;
+  if (isBusBookingAlertText(subject, subject, scope)) return true;
+  if (isDeliveryAlertText(subject, subject, scope)) return true;
+  return STRONG_PERSONAL_PROOF_PATTERN.test(scope);
+}
+
+export function isPromoOrNewsletter(input: {
+  subject: string;
+  body: string;
+  labels: string[];
+  isBulk?: boolean;
+}): { isBulkOrPromo: boolean; isNewsletter: boolean; isPromoOffer: boolean; reason: string } {
+  const subjectAndLead = `${input.subject} ${input.body.slice(0, 500)}`;
+  const isPromoLabel =
+    input.labels.includes("CATEGORY_PROMOTIONS") ||
+    input.labels.includes("CATEGORY_SOCIAL") ||
+    input.labels.includes("CATEGORY_FORUMS");
+  const isNewsletter = NEWSLETTER_DIGEST_PATTERN.test(subjectAndLead);
+  const isPromoOffer = PROMO_OFFER_PATTERN.test(subjectAndLead);
+  const isBulkHeader = Boolean(input.isBulk);
+
+  if (isNewsletter) {
+    return {
+      isBulkOrPromo: true,
+      isNewsletter: true,
+      isPromoOffer,
+      reason: "Looks like a newsletter or digest."
+    };
+  }
+  if (isPromoOffer) {
+    return {
+      isBulkOrPromo: true,
+      isNewsletter: false,
+      isPromoOffer: true,
+      reason: "Has a date, but looks like a promotion or offer."
+    };
+  }
+  if (isPromoLabel || isBulkHeader) {
+    return {
+      isBulkOrPromo: true,
+      isNewsletter: false,
+      isPromoOffer: false,
+      reason: "Sent as bulk or promotional mail."
+    };
+  }
+  return {
+    isBulkOrPromo: false,
+    isNewsletter: false,
+    isPromoOffer: false,
+    reason: ""
+  };
 }
 
 export function isNoiseOrPromoEmail(input: {
@@ -255,39 +478,34 @@ export function isNoiseOrPromoEmail(input: {
   labels: string[];
   isBulk?: boolean;
 }): boolean {
-  const highValue = isHighValueEmail(input.subject, input.body);
-  if (highValue) return false;
-
-  const isPromoLabel =
-    input.labels.includes("CATEGORY_PROMOTIONS") ||
-    input.labels.includes("CATEGORY_SOCIAL") ||
-    input.labels.includes("CATEGORY_FORUMS");
-
-  if (isPromoLabel || input.isBulk) {
-    return true;
-  }
-  return PROMO_NOISE_PATTERN.test(`${input.subject} ${input.body.slice(0, 600)}`);
+  const check = isPromoOrNewsletter(input);
+  if (!check.isBulkOrPromo) return false;
+  return !hasStrongPersonalProof(input.subject, input.body);
 }
 
-export function redactPotentialOtps(text: string): string {
-  return text.replace(/\b\d{4,8}\b/g, "[REDACTED]");
-}
+export function analyzeEmailMessage(
+  input: {
+    externalId: string;
+    sender: string;
+    subject: string;
+    body: string;
+    receivedAtMillis: number;
+    labels: string[];
+    isBulk?: boolean;
+    senderRule?: "MUTE" | "IMPORTANT" | "REJECT_TRACK" | null;
+  },
+  context: AnalyzeContext = {}
+): AnalyzedReminder | null {
+  const nowMillis = context.nowMillis ?? Date.now();
+  const tzOffset = context.tzOffsetMinutes ?? 0;
+  const timeZone = normalizeTimeZone(context.timeZone, tzOffset);
 
-export function analyzeEmailMessage(input: {
-  externalId: string;
-  sender: string;
-  subject: string;
-  body: string;
-  receivedAtMillis: number;
-  labels: string[];
-  isBulk?: boolean;
-  senderRule?: "MUTE" | "IMPORTANT" | null;
-}) {
+  // 1. Sender rules first (Mute drops immediately)
   if (input.senderRule === "MUTE") {
     return null;
   }
 
-  // Strictly skip pure OTP / one-time verification code emails; keep real security warnings (with codes redacted).
+  // Pure OTP / one-time verification code emails are never saved; real security alerts keep warning text with codes redacted.
   const isSecurity = isSecurityAlertText("", input.subject, input.subject, input.body.slice(0, 800));
   const combinedHeader = `${input.subject} ${input.body.slice(0, 260)}`;
   if (!isSecurity && looksLikeOtp(combinedHeader)) {
@@ -296,62 +514,126 @@ export function analyzeEmailMessage(input: {
 
   const cleanTitle = input.subject.replace(/^(re|fwd):\s*/i, "").trim().slice(0, 80);
 
-  // High-priority security warnings surface immediately even without a deadline date.
   if (isSecurity) {
     const firstSentence = redactPotentialOtps(
       (input.body.split(/(?<=[.!?\n])\s+/).find((s) => s.trim().length > 12) ?? input.subject)
         .replace(/\s+/g, " ")
         .trim()
-        .slice(0, 170)
+        .slice(0, 190)
     );
     return {
       externalId: input.externalId,
       title: redactPotentialOtps(cleanTitle || "Security alert"),
-      taskCategory: "SECURITY" as TaskCategory,
+      taskCategory: "SECURITY",
       sender: extractSenderDisplay(input.sender),
       subject: redactPotentialOtps(input.subject),
       sourceSentence: firstSentence,
-      deadlineMillis: input.receivedAtMillis > 0 ? input.receivedAtMillis : Date.now(),
-      priority: "HIGH" as Priority,
+      deadlineMillis: input.receivedAtMillis > 0 ? input.receivedAtMillis : nowMillis,
+      hasTime: true,
+      priority: "HIGH",
       score: 98,
+      confidence: 95,
+      needsReview: false,
+      reviewReason: "",
       isUnsure: false,
-      sourceDeleted: input.labels.includes("TRASH")
+      sourceDeleted: input.labels.includes("TRASH"),
+      isDeadlineChangeSignal: false
     };
   }
 
-  // Smart Noise Blocker: drop boring promotions, contests, newsletters, and product launches
-  // unless the user explicitly marked this sender as IMPORTANT.
-  if (input.senderRule !== "IMPORTANT" && isNoiseOrPromoEmail(input)) {
+  // 2. Check bulk/promo/newsletter signals before trusting generic keywords.
+  const noiseCheck = isPromoOrNewsletter(input);
+  const extracted = extractDeadline(input.subject, input.body, input.receivedAtMillis, {
+    timeZone,
+    tzOffsetMinutes: tzOffset,
+    nowMillis
+  });
+  const strongProof = hasStrongPersonalProof(input.subject, input.body, extracted?.sourceSentence ?? "");
+  const isSenderImportant = input.senderRule === "IMPORTANT";
+  const isImportantOrStarred =
+    isSenderImportant ||
+    input.labels.includes("IMPORTANT") ||
+    input.labels.includes("STARRED");
+
+  // Drop newsletters/digests/bulk promos outright unless user trusted the sender OR there is strong personal proof.
+  if (noiseCheck.isBulkOrPromo && !isSenderImportant && !strongProof) {
     return null;
   }
 
-  const keywordScore = scoreKeywords(input.subject, input.body);
-  const extracted = extractDeadline(input.subject, input.body, input.receivedAtMillis);
-  const importantOrStarred =
-    input.senderRule === "IMPORTANT" ||
-    input.labels.includes("IMPORTANT") ||
-    input.labels.includes("STARRED");
-  if (!extracted || (keywordScore === 0 && !importantOrStarred)) {
+  // No date found => not a deadline reminder.
+  if (!extracted) {
     return null;
   }
+
+  // 3. Require either an action phrase near the date, strong personal proof, or explicit Important/Starred signal.
+  const subjectHasAction = ACTION_PHRASE_PATTERN.test(input.subject) || WEAK_ACTION_PATTERN.test(input.subject);
+  if (!extracted.hasActionPhrase && !extracted.hasWeakAction && !isImportantOrStarred && !strongProof) {
+    return null;
+  }
+
+  // 4. Classify strictly (bill requires bill words + amount OR payment due phrase).
+  const taskCategory = classifyTaskCategory(input.subject, input.body);
+
+  // 5. Confidence scoring (0-100) decides schedule vs. Needs review vs. drop.
+  let confidence = 25;
+  if (extracted.hasActionPhrase) confidence += 35;
+  else if (extracted.hasWeakAction) confidence += 18;
+  if (strongProof) confidence += 25;
+  if (subjectHasAction) confidence += 10;
+  if (isSenderImportant) confidence += 30;
+  else if (isImportantOrStarred) confidence += 12;
+
   const lowerSender = input.sender.toLowerCase();
-  const senderScore = importantOrStarred || /\.edu|\.ac\.|bank|accounts|placement|exam|gov\.in|tneb/.test(lowerSender) ? 25 : 10;
-  const { score, priority } = computePriority(extracted.deadlineMillis, Date.now(), senderScore, keywordScore);
-  const boostedScore = input.senderRule === "IMPORTANT" ? Math.min(100, score + 15) : score;
-  const boostedPriority: Priority = boostedScore >= 70 ? "HIGH" : boostedScore >= 40 ? "MEDIUM" : priority;
+  const isInstitutionalSender = /\.edu\b|\.ac\.[a-z]{2}\b|placement|exam|gov\.in\b|tneb|bescom|bank|irctc|redbus|abhibus/.test(lowerSender);
+  if (isInstitutionalSender && !noiseCheck.isPromoOffer && !noiseCheck.isNewsletter) {
+    confidence += 15;
+  }
+
+  if (extracted.isAmbiguousNumeric) confidence -= 22;
+  if (noiseCheck.isBulkOrPromo && !isSenderImportant) confidence -= 25;
+  if (noiseCheck.isPromoOffer && !isSenderImportant) confidence -= 20;
+  if (noiseCheck.isNewsletter && !isSenderImportant) confidence -= 35;
+  if (input.body.toLowerCase().includes("unsubscribe") && !strongProof && !isSenderImportant) {
+    confidence -= 15;
+  }
+
+  confidence = Math.max(0, Math.min(100, confidence));
+  if (confidence < CONFIDENCE_REVIEW_THRESHOLD) {
+    return null;
+  }
+
+  const reasons: string[] = [];
+  if (noiseCheck.isBulkOrPromo && !isSenderImportant) reasons.push(noiseCheck.reason);
+  if (extracted.isAmbiguousNumeric) reasons.push("Date format is ambiguous (DD/MM vs MM/DD).");
+  if (!extracted.hasActionPhrase) reasons.push("Found a date without a clear action phrase.");
+
+  const needsReview = confidence < CONFIDENCE_AUTO_THRESHOLD && !isSenderImportant;
+  const senderBoost = isSenderImportant ? 25 : isInstitutionalSender ? 20 : isImportantOrStarred ? 15 : 8;
+  const actionBoost = extracted.hasActionPhrase ? 12 : 4;
+  const { score, priority } = computeDynamicPriority(extracted.deadlineMillis, nowMillis, {
+    taskCategory,
+    baseBoost: Math.min(25, Math.round((senderBoost + actionBoost) * 0.7)),
+    timeZone,
+    tzOffsetMinutes: tzOffset
+  });
 
   return {
     externalId: input.externalId,
     title: cleanTitle || extracted.sourceSentence.slice(0, 80),
-    taskCategory: classifyTaskCategory(input.subject, input.body),
+    taskCategory,
     sender: extractSenderDisplay(input.sender),
     subject: input.subject,
     sourceSentence: extracted.sourceSentence,
     deadlineMillis: extracted.deadlineMillis,
-    priority: boostedPriority,
-    score: boostedScore,
-    isUnsure: extracted.isUnsure,
-    sourceDeleted: input.labels.includes("TRASH")
+    hasTime: extracted.hasTime,
+    priority,
+    score,
+    confidence,
+    needsReview,
+    reviewReason: needsReview ? (reasons[0] ?? "Low confidence — please confirm if this is a task.") : "",
+    isUnsure: needsReview || extracted.isAmbiguousNumeric,
+    sourceDeleted: input.labels.includes("TRASH"),
+    isDeadlineChangeSignal: isDeadlineExtensionText(`${input.subject} ${extracted.sourceSentence}`)
   };
 }
 
@@ -364,8 +646,11 @@ export function extractSenderDisplay(rawFrom: string): string {
   return trimmed.replace(/^["']+|["']+$/g, "").trim();
 }
 
-export function computeMorning630Millis(deadlineMillis: number): number {
-  const d = new Date(deadlineMillis);
-  d.setHours(6, 30, 0, 0);
-  return d.getTime();
+export function computeMorning630Millis(deadlineMillis: number, timeZone = "UTC", tzOffsetMinutes = 0): number {
+  const safeTz = normalizeTimeZone(timeZone, tzOffsetMinutes);
+  const parts = getZonedParts(deadlineMillis, safeTz);
+  return (
+    zonedDateTimeToUtcMillis(parts.year, parts.month, parts.day, 6, 30, safeTz, tzOffsetMinutes) ??
+    deadlineMillis
+  );
 }

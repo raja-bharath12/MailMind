@@ -3,10 +3,16 @@ import crypto from "crypto";
 import { NextRequest } from "next/server";
 import { classifyTaskCategory, looksLikeOtp } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
-import { clampTzOffset, getCategoryGroup, shouldKeepActiveReminder } from "@/lib/categories";
-import { getSql } from "@/lib/db";
+import {
+  clampTzOffset,
+  computeDynamicPriority,
+  getCategoryGroup,
+  shouldKeepActiveReminder
+} from "@/lib/categories";
+import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
+import { isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
 import type { Priority, ReminderDTO, TaskCategory } from "@/lib/types";
 
 const ALLOWED_CATEGORIES = new Set<TaskCategory>([
@@ -20,24 +26,54 @@ const ALLOWED_PRIORITIES = new Set<Priority>(["HIGH", "MEDIUM", "LOW"]);
 const MIN_DEADLINE_MS = Date.UTC(2020, 0, 1);
 const MAX_DEADLINE_MS = Date.UTC(2100, 0, 1);
 
-function mapRow(row: Record<string, unknown>): ReminderDTO {
+function mapRow(
+  row: Record<string, unknown>,
+  now: number,
+  timeZone: string,
+  tzOffset: number
+): ReminderDTO {
+  const deadlineMillis = Number(row.deadline_millis);
+  const taskCategory = String(row.task_category) as TaskCategory;
+  const isEdited = Boolean(row.is_edited);
+  const status = String(row.status) as ReminderDTO["status"];
+
+  // Dynamically recalculate urgency relative to "now" so priorities rise as the deadline nears.
+  const basePriority = String(row.priority) as Priority;
+  const baseScore = Number(row.score ?? 50);
+  const dynamic =
+    status === "ACTIVE" && !isEdited
+      ? computeDynamicPriority(deadlineMillis, now, {
+          taskCategory,
+          baseBoost: Math.min(20, Math.max(0, Math.round((baseScore % 30) * 0.6))),
+          timeZone,
+          tzOffsetMinutes: tzOffset
+        })
+      : { priority: basePriority, score: baseScore };
+
   return {
     id: Number(row.id),
     sourceType: String(row.source_type) as ReminderDTO["sourceType"],
     sourceId: String(row.source_id),
     externalId: String(row.external_id),
     title: String(row.title),
-    taskCategory: String(row.task_category) as TaskCategory,
+    taskCategory,
     sender: String(row.sender),
     subject: String(row.subject),
     sourceSentence: String(row.source_sentence),
-    deadlineMillis: Number(row.deadline_millis),
+    deadlineMillis,
+    previousDeadlineMillis: Number(row.previous_deadline_millis ?? 0),
+    deadlineChangedAt: Number(row.deadline_changed_at ?? 0),
+    hasTime: row.has_time === undefined ? true : Boolean(row.has_time),
     customRemindAtMillis: Number(row.custom_remind_at_millis),
     morningReminderEnabled: Boolean(row.morning_reminder_enabled),
     followupCheckEnabled: Boolean(row.followup_check_enabled),
-    priority: String(row.priority) as Priority,
-    score: Number(row.score),
-    status: String(row.status) as ReminderDTO["status"],
+    priority: dynamic.priority,
+    score: dynamic.score,
+    confidence: Number(row.confidence ?? 80),
+    needsReview: Boolean(row.needs_review ?? false),
+    reviewReason: String(row.review_reason ?? ""),
+    isEdited,
+    status,
     completedAtMillis: Number(row.completed_at_millis),
     notifiedMainAt: Number(row.notified_main_at),
     notifiedFollowupAt: Number(row.notified_followup_at),
@@ -53,19 +89,30 @@ export async function GET(request: NextRequest) {
     return jsonNoStore({ error: "Unauthorized" }, { status: 401 });
   }
   const tzOffset = clampTzOffset(request.nextUrl.searchParams.get("tzOffset"));
+  const tzParam = request.nextUrl.searchParams.get("timezone");
   const selectedAccount = (request.nextUrl.searchParams.get("account") ?? "").trim().toLowerCase();
   const isPrimaryAccount = !selectedAccount || selectedAccount === user.email.toLowerCase();
   const now = Date.now();
   const sql = getSql();
+  await ensureSchemaUpgrades();
+
+  let userTimeZone = normalizeTimeZone(tzParam, tzOffset);
+  if (!isValidTimeZone(tzParam)) {
+    const tzRows = (await sql`SELECT timezone FROM users WHERE id = ${user.id} LIMIT 1`) as Array<{ timezone?: string }>;
+    if (isValidTimeZone(tzRows[0]?.timezone)) {
+      userTimeZone = tzRows[0]!.timezone!;
+    }
+  }
+
   const rows = (await sql`
     SELECT *
     FROM reminders
     WHERE user_id = ${user.id} AND status != 'DISMISSED'
-    ORDER BY score DESC, deadline_millis ASC
+    ORDER BY deadline_millis ASC, score DESC
   `) as Record<string, unknown>[];
 
   const reminders = rows
-    .map(mapRow)
+    .map((row) => mapRow(row, now, userTimeZone, tzOffset))
     .filter((r) => {
       if (selectedAccount) {
         if (r.sourceType === "EMAIL") {
@@ -74,12 +121,12 @@ export async function GET(request: NextRequest) {
           return false;
         }
       }
-      if (r.status === "DONE") return true;
+      if (r.status === "DONE" || r.needsReview) return true;
       const group = getCategoryGroup(r.taskCategory, r.title, r.subject, r.sourceSentence);
-      return shouldKeepActiveReminder(group, r.deadlineMillis, now, tzOffset);
+      return shouldKeepActiveReminder(group, r.deadlineMillis, now, tzOffset, userTimeZone);
     });
 
-  return jsonNoStore({ reminders });
+  return jsonNoStore({ reminders, timeZone: userTimeZone });
 }
 
 export async function POST(request: NextRequest) {
@@ -107,6 +154,7 @@ export async function POST(request: NextRequest) {
     sourceSentence?: string;
     taskCategory?: TaskCategory | "AUTO";
     deadlineMillis?: number;
+    hasTime?: boolean;
     customRemindAtMillis?: number;
     morningReminderEnabled?: boolean;
     followupCheckEnabled?: boolean;
@@ -131,7 +179,6 @@ export async function POST(request: NextRequest) {
     return jsonNoStore({ error: "Invalid customRemindAtMillis" }, { status: 400 });
   }
 
-  // Never store OTP-like content, even when synced from an Android SMS build.
   if (looksLikeOtp(title) || looksLikeOtp(note) || looksLikeOtp(sender)) {
     metric("mailmind.reminders.created", 1, { outcome: "otp_blocked", sourceType: body.sourceType === "SMS" ? "SMS" : "MANUAL" });
     return jsonNoStore({ error: "OTP content is blocked for privacy" }, { status: 400 });
@@ -156,21 +203,26 @@ export async function POST(request: NextRequest) {
       ? (body.priority as Priority)
       : "MEDIUM";
   const score = priority === "HIGH" ? 90 : priority === "MEDIUM" ? 60 : 30;
+  const hasTime = body.hasTime !== false;
   const now = Date.now();
 
   const sql = getSql();
+  await ensureSchemaUpgrades();
   const inserted = (await sql`
     INSERT INTO reminders (
       user_id, source_type, source_id, external_id, title, task_category,
-      sender, subject, source_sentence, deadline_millis, custom_remind_at_millis,
-      morning_reminder_enabled, followup_check_enabled, priority, score, status,
+      sender, subject, source_sentence, deadline_millis, previous_deadline_millis,
+      deadline_changed_at, has_time, custom_remind_at_millis,
+      morning_reminder_enabled, followup_check_enabled, priority, score,
+      confidence, needs_review, review_reason, is_edited, status,
       is_unsure, source_deleted, created_at
     ) VALUES (
       ${user.id}, ${sourceType}, ${sourceId}, ${externalId}, ${title}, ${taskCategory},
       ${sender || (sourceType === "SMS" ? "SMS" : "Manual reminder")},
-      '', ${note}, ${Math.trunc(deadlineMillis)}, ${Math.trunc(customRemindAtMillis)},
+      '', ${note}, ${Math.trunc(deadlineMillis)}, 0,
+      0, ${hasTime}, ${Math.trunc(customRemindAtMillis)},
       ${body.morningReminderEnabled !== false}, ${body.followupCheckEnabled !== false},
-      ${priority}, ${score}, 'ACTIVE', FALSE, FALSE, ${now}
+      ${priority}, ${score}, 100, FALSE, '', TRUE, 'ACTIVE', FALSE, FALSE, ${now}
     )
     ON CONFLICT (user_id, source_type, source_id, external_id) DO NOTHING
     RETURNING *
@@ -180,5 +232,5 @@ export async function POST(request: NextRequest) {
   if (inserted.length === 0) {
     return jsonNoStore({ ok: true, duplicate: true }, { status: 200 });
   }
-  return jsonNoStore({ reminder: mapRow(inserted[0]) }, { status: 201 });
+  return jsonNoStore({ reminder: mapRow(inserted[0], now, "UTC", 0) }, { status: 201 });
 }

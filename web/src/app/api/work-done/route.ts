@@ -1,8 +1,15 @@
 import { NextRequest } from "next/server";
 import { authenticateRequest } from "@/lib/auth";
-import { clampTzOffset, getCategoryGroup, shiftedDate, shouldKeepActiveReminder, toYmdWithOffset } from "@/lib/categories";
-import { getSql } from "@/lib/db";
+import {
+  clampTzOffset,
+  getCategoryGroup,
+  getDayPartsCompat,
+  shouldKeepActiveReminder,
+  toYmdWithOffset
+} from "@/lib/categories";
+import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { jsonNoStore } from "@/lib/security";
+import { isValidTimeZone, normalizeTimeZone } from "@/lib/timezone";
 
 function matchesPeriod(ymd: string, range: "day" | "month" | "year", value: string): boolean {
   if (range === "month") return ymd.slice(0, 7) === value;
@@ -17,12 +24,24 @@ export async function GET(request: NextRequest) {
   }
 
   const tzOffset = clampTzOffset(request.nextUrl.searchParams.get("tzOffset"));
+  const tzParam = request.nextUrl.searchParams.get("timezone");
   const selectedAccount = (request.nextUrl.searchParams.get("account") ?? "").trim().toLowerCase();
   const isPrimaryAccount = !selectedAccount || selectedAccount === user.email.toLowerCase();
 
+  const sql = getSql();
+  await ensureSchemaUpgrades();
+
+  let userTimeZone = normalizeTimeZone(tzParam, tzOffset);
+  if (!isValidTimeZone(tzParam)) {
+    const tzRows = (await sql`SELECT timezone FROM users WHERE id = ${user.id} LIMIT 1`) as Array<{ timezone?: string }>;
+    if (isValidTimeZone(tzRows[0]?.timezone)) {
+      userTimeZone = tzRows[0]!.timezone!;
+    }
+  }
+
   const rawRange = request.nextUrl.searchParams.get("range") ?? "day";
   const range: "day" | "month" | "year" = rawRange === "month" || rawRange === "year" ? rawRange : "day";
-  const today = toYmdWithOffset(Date.now(), tzOffset);
+  const today = toYmdWithOffset(Date.now(), tzOffset, userTimeZone);
   const rawValue = request.nextUrl.searchParams.get("value") ?? "";
   const value =
     range === "month"
@@ -32,15 +51,18 @@ export async function GET(request: NextRequest) {
         : (/^\d{4}-\d{2}-\d{2}$/.test(rawValue) ? rawValue : today);
 
   const now = Date.now();
-  const sql = getSql();
   const rows = (await sql`
-    SELECT id, title, task_category, status, deadline_millis, completed_at_millis, source_type, source_id
+    SELECT id, title, subject, source_sentence, task_category, status, deadline_millis, completed_at_millis, source_type, source_id, needs_review
     FROM reminders
-    WHERE user_id = ${user.id} AND status != 'DISMISSED'
+    WHERE user_id = ${user.id}
+      AND status != 'DISMISSED'
+      AND COALESCE(needs_review, FALSE) = FALSE
     ORDER BY deadline_millis ASC
   `) as Array<{
     id: number;
     title: string;
+    subject: string;
+    source_sentence: string;
     task_category: string;
     status: string;
     deadline_millis: number;
@@ -59,21 +81,25 @@ export async function GET(request: NextRequest) {
 
   const allCompletedTotal = accountRows.filter((r) => r.status === "DONE").length;
 
-  // Include a DONE task in the period when EITHER it was completed in that period OR its deadline is in that period,
-  // so clicking "Done" immediately increments the Work Done chart and appears inside the chart drawer.
   const tasks = accountRows
     .map((r) => {
       const deadlineMillis = Number(r.deadline_millis);
       const completedAtMillis = Number(r.completed_at_millis ?? 0);
-      const group = getCategoryGroup(String(r.task_category), String(r.title));
-      if (r.status === "ACTIVE" && !shouldKeepActiveReminder(group, deadlineMillis, now, tzOffset)) {
+      // Include subject & source_sentence so chart buckets match schedule tabs identically.
+      const group = getCategoryGroup(
+        String(r.task_category),
+        String(r.title),
+        String(r.subject ?? ""),
+        String(r.source_sentence ?? "")
+      );
+      if (r.status === "ACTIVE" && !shouldKeepActiveReminder(group, deadlineMillis, now, tzOffset, userTimeZone)) {
         return null;
       }
       const doneInPeriod =
         r.status === "DONE" &&
         completedAtMillis > 0 &&
-        matchesPeriod(toYmdWithOffset(completedAtMillis, tzOffset), range, value);
-      const dueInPeriod = matchesPeriod(toYmdWithOffset(deadlineMillis, tzOffset), range, value);
+        matchesPeriod(toYmdWithOffset(completedAtMillis, tzOffset, userTimeZone), range, value);
+      const dueInPeriod = matchesPeriod(toYmdWithOffset(deadlineMillis, tzOffset, userTimeZone), range, value);
       const included = r.status === "DONE" ? doneInPeriod || dueInPeriod : dueInPeriod;
       if (!included) return null;
       const chartMillis = r.status === "DONE" && doneInPeriod ? completedAtMillis : deadlineMillis;
@@ -100,7 +126,7 @@ export async function GET(request: NextRequest) {
   if (range === "day") {
     const groups: Array<{ key: "work" | "billing" | "security" | "other"; label: string }> = [
       { key: "work", label: "Work" },
-      { key: "billing", label: "Billing" },
+      { key: "billing", label: "Bills" },
       { key: "security", label: "Sec" },
       { key: "other", label: "Other" }
     ];
@@ -116,7 +142,7 @@ export async function GET(request: NextRequest) {
   } else if (range === "month") {
     buckets = ["W1", "W2", "W3", "W4", "W5"].map((label, idx) => {
       const sub = tasks.filter((t) => {
-        const day = shiftedDate(t.chartMillis, tzOffset).getUTCDate();
+        const { day } = getDayPartsCompat(t.chartMillis, tzOffset, userTimeZone);
         return Math.min(4, Math.floor((day - 1) / 7)) === idx;
       });
       return {
@@ -129,7 +155,7 @@ export async function GET(request: NextRequest) {
   } else {
     const letters = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
     buckets = letters.map((label, monthIdx) => {
-      const sub = tasks.filter((t) => shiftedDate(t.chartMillis, tzOffset).getUTCMonth() === monthIdx);
+      const sub = tasks.filter((t) => getDayPartsCompat(t.chartMillis, tzOffset, userTimeZone).monthIndex === monthIdx);
       return {
         label,
         completed: sub.filter((t) => t.status === "DONE").length,

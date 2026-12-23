@@ -23,6 +23,12 @@ public class DateExtractor {
             Pattern.compile("\\b(0?[1-9]|1[0-2])/(0?[1-9]|1[0-2])(?:/(\\d{2,4}))?\\b");
     private static final Pattern UNAMBIGUOUS_DMY_DATE =
             Pattern.compile("\\b(1[3-9]|2[0-9]|3[01])/(0?[1-9]|1[0-2])(?:/(\\d{2,4}))?\\b");
+    private static final Pattern EXPLICIT_TIME_12H =
+            Pattern.compile("\\b(1[0-2]|0?[1-9])(?::([0-5]\\d))?\\s*(am|pm)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern EXPLICIT_TIME_24H =
+            Pattern.compile("\\b([01]?\\d|2[0-3]):([0-5]\\d)\\b");
+    private static final Pattern FUTURE_INTENT_PATTERN =
+            Pattern.compile("\\b(next\\s+year|upcoming|will\\s+be\\s+held|scheduled|renew|expires?|register|apply|submit|last\\s+date|deadline|due\\s+(?:by|on|date)|extended|postponed|rescheduled)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern FOUR_DIGIT_YEAR = Pattern.compile("\\b(19|20)\\d{2}\\b");
     private static final long DAY_MS = 24L * 60L * 60L * 1000L;
     private static final int MAX_SENTENCE_LEN = 180;
@@ -114,10 +120,15 @@ public class DateExtractor {
                 continue;
             }
             long millis = dates.get(0).getTime();
-            // Year-less dates earlier in the calendar year (e.g. "03/04" received in Dec) refer to next year.
+            // Year-less dates earlier in the calendar year roll over only near Dec->Jan or with future wording.
             if (!FOUR_DIGIT_YEAR.matcher(matchedText).find() && millis < anchorMillis - 7L * DAY_MS) {
                 ZoneId zone = ZoneId.systemDefault();
-                millis = Instant.ofEpochMilli(millis).atZone(zone).plusYears(1).toInstant().toEpochMilli();
+                ZonedDateTime anchorZdt = Instant.ofEpochMilli(anchorMillis).atZone(zone);
+                ZonedDateTime candZdt = Instant.ofEpochMilli(millis).atZone(zone);
+                boolean nearYearBoundary = anchorZdt.getMonthValue() == 12 && candZdt.getMonthValue() == 1;
+                if (nearYearBoundary || FUTURE_INTENT_PATTERN.matcher(sentence).find()) {
+                    millis = candZdt.plusYears(1).toInstant().toEpochMilli();
+                }
             }
             if (!isPlausibleDeadline(millis, anchorMillis)) {
                 continue;
@@ -149,16 +160,44 @@ public class DateExtractor {
         try {
             LocalDate date = LocalDate.of(year, month, day);
             if (yearStr == null && date.isBefore(anchor.toLocalDate().minusDays(7))) {
-                date = date.plusYears(1);
+                boolean nearYearBoundary = anchor.getMonthValue() == 12 && month == 1;
+                if (nearYearBoundary || FUTURE_INTENT_PATTERN.matcher(sentence).find()) {
+                    date = date.plusYears(1);
+                }
             }
-            long millis = date.atTime(9, 0).atZone(zone).toInstant().toEpochMilli();
+            int[] timeHint = extractExplicitTime(sentence);
+            boolean hasExplicitTime = timeHint != null;
+            int hour = hasExplicitTime ? timeHint[0] : 23;
+            int minute = hasExplicitTime ? timeHint[1] : 59;
+            long millis = date.atTime(hour, minute).atZone(zone).toInstant().toEpochMilli();
             if (!isPlausibleDeadline(millis, anchorMillis)) {
                 return null;
             }
-            return new ExtractedDate(millis, trimSentence(sentence), true);
+            return new ExtractedDate(millis, trimSentence(sentence), !hasExplicitTime);
         } catch (RuntimeException ignored) {
             return null;
         }
+    }
+
+    @Nullable
+    private static int[] extractExplicitTime(@NonNull String sentence) {
+        Matcher m12 = EXPLICIT_TIME_12H.matcher(sentence);
+        if (m12.find()) {
+            int hour = Integer.parseInt(m12.group(1));
+            int minute = m12.group(2) != null ? Integer.parseInt(m12.group(2)) : 0;
+            String ampm = m12.group(3).toLowerCase(Locale.ROOT);
+            if ("pm".equals(ampm) && hour < 12) {
+                hour += 12;
+            } else if ("am".equals(ampm) && hour == 12) {
+                hour = 0;
+            }
+            return new int[]{hour, minute};
+        }
+        Matcher m24 = EXPLICIT_TIME_24H.matcher(sentence);
+        if (m24.find()) {
+            return new int[]{Integer.parseInt(m24.group(1)), Integer.parseInt(m24.group(2))};
+        }
+        return null;
     }
 
     private static boolean isAmbiguousNumericDate(@NonNull String matchedText) {

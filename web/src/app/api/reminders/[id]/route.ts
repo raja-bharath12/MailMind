@@ -2,7 +2,8 @@ import { metric } from "@vercel/functions";
 import { NextRequest } from "next/server";
 import { looksLikeOtp } from "@/lib/analyzer";
 import { authenticateRequest } from "@/lib/auth";
-import { getSql } from "@/lib/db";
+import { extractSenderKey } from "@/lib/categories";
+import { ensureSchemaUpgrades, getSql } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rateLimit";
 import { jsonNoStore, verifySameOriginCsrf } from "@/lib/security";
 
@@ -35,9 +36,10 @@ export async function PATCH(
   }
 
   let body: {
-    action?: "done" | "reopen" | "snooze_1h" | "edit";
+    action?: "done" | "reopen" | "snooze_1h" | "edit" | "confirm_task" | "not_deadline";
     title?: string;
     deadlineMillis?: number;
+    hasTime?: boolean;
     priority?: "HIGH" | "MEDIUM" | "LOW";
   };
   try {
@@ -47,17 +49,62 @@ export async function PATCH(
   }
 
   const sql = getSql();
+  await ensureSchemaUpgrades();
   const now = Date.now();
 
   if (body.action === "done") {
     await sql`
       UPDATE reminders
-      SET status = 'DONE', completed_at_millis = ${now}
+      SET status = 'DONE', completed_at_millis = ${now}, needs_review = FALSE
       WHERE id = ${reminderId} AND user_id = ${user.id}
     `;
     await sql`UPDATE notifications SET is_read = TRUE WHERE reminder_id = ${reminderId} AND user_id = ${user.id}`;
     metric("mailmind.reminders.completed", 1, { outcome: "success" });
     return jsonNoStore({ ok: true });
+  }
+
+  if (body.action === "confirm_task") {
+    await sql`
+      UPDATE reminders
+      SET needs_review = FALSE, review_reason = '', confidence = 100, is_unsure = FALSE, is_edited = TRUE, status = 'ACTIVE'
+      WHERE id = ${reminderId} AND user_id = ${user.id}
+    `;
+    metric("mailmind.reminders.confirmed", 1, { outcome: "success" });
+    return jsonNoStore({ ok: true });
+  }
+
+  if (body.action === "not_deadline") {
+    const existing = (await sql`
+      SELECT sender FROM reminders WHERE id = ${reminderId} AND user_id = ${user.id} LIMIT 1
+    `) as Array<{ sender?: string }>;
+    await sql`DELETE FROM notifications WHERE reminder_id = ${reminderId} AND user_id = ${user.id}`;
+    await sql`
+      UPDATE reminders
+      SET status = 'DISMISSED', needs_review = FALSE, completed_at_millis = 0
+      WHERE id = ${reminderId} AND user_id = ${user.id}
+    `;
+
+    let senderKey = "";
+    let rejectCount = 0;
+    let suggestMute = false;
+    const rawSender = existing[0]?.sender ?? "";
+    if (rawSender.trim()) {
+      senderKey = extractSenderKey(rawSender);
+      if (senderKey) {
+        const upserted = (await sql`
+          INSERT INTO sender_rules (user_id, sender_key, rule, reject_count, created_at)
+          VALUES (${user.id}, ${senderKey}, 'REJECT_TRACK', 1, ${now})
+          ON CONFLICT (user_id, sender_key) DO UPDATE SET
+            reject_count = sender_rules.reject_count + 1,
+            created_at = EXCLUDED.created_at
+          RETURNING rule, reject_count
+        `) as Array<{ rule: string; reject_count: number }>;
+        rejectCount = Number(upserted[0]?.reject_count ?? 1);
+        suggestMute = upserted[0]?.rule !== "MUTE" && rejectCount >= 2;
+      }
+    }
+    metric("mailmind.reminders.rejected", 1, { suggestMute: String(suggestMute) });
+    return jsonNoStore({ ok: true, senderKey, senderDisplay: rawSender, rejectCount, suggestMute });
   }
 
   if (body.action === "snooze_1h") {
@@ -99,15 +146,23 @@ export async function PATCH(
     }
     cleanPriority = body.priority;
   }
+  const cleanHasTime = typeof body.hasTime === "boolean" ? body.hasTime : null;
 
-  if ((cleanTitle && cleanTitle.length > 0) || cleanDeadline !== null || cleanPriority !== null) {
+  if ((cleanTitle && cleanTitle.length > 0) || cleanDeadline !== null || cleanPriority !== null || cleanHasTime !== null) {
     await sql`
       UPDATE reminders
       SET
         title = COALESCE(${cleanTitle && cleanTitle.length > 0 ? cleanTitle : null}, title),
         deadline_millis = COALESCE(${cleanDeadline}, deadline_millis),
+        has_time = COALESCE(${cleanHasTime}, has_time),
         priority = COALESCE(${cleanPriority}, priority),
-        is_unsure = FALSE
+        is_unsure = FALSE,
+        needs_review = FALSE,
+        review_reason = '',
+        confidence = 100,
+        is_edited = TRUE,
+        notified_main_at = CASE WHEN ${cleanDeadline} IS NOT NULL THEN 0 ELSE notified_main_at END,
+        notified_followup_at = CASE WHEN ${cleanDeadline} IS NOT NULL THEN 0 ELSE notified_followup_at END
       WHERE id = ${reminderId} AND user_id = ${user.id}
     `;
   }
@@ -148,12 +203,11 @@ export async function DELETE(
   }
 
   await sql`DELETE FROM notifications WHERE reminder_id = ${reminderId} AND user_id = ${user.id}`;
-  // Keep DISMISSED tombstones for EMAIL/SMS so sync never recreates removed items.
   if (rows[0].source_type === "MANUAL") {
     await sql`DELETE FROM reminders WHERE id = ${reminderId} AND user_id = ${user.id}`;
   } else {
     await sql`
-      UPDATE reminders SET status = 'DISMISSED', completed_at_millis = 0
+      UPDATE reminders SET status = 'DISMISSED', needs_review = FALSE, completed_at_millis = 0
       WHERE id = ${reminderId} AND user_id = ${user.id}
     `;
   }

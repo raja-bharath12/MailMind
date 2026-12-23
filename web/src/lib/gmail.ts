@@ -427,3 +427,110 @@ export async function fetchGmailThreadOrMessage(
     throw err;
   }
 }
+
+export async function watchGmailInbox(
+  accessToken: string,
+  topicName: string
+): Promise<{ historyId: string; expiration: number }> {
+  const res = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/watch", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      topicName,
+      labelIds: ["INBOX"]
+    }),
+    cache: "no-store"
+  });
+  if (!res.ok) {
+    throw new Error(`GMAIL_WATCH_HTTP_${res.status}`);
+  }
+  const data = (await res.json()) as { historyId?: string; expiration?: string | number };
+  return {
+    historyId: String(data.historyId ?? ""),
+    expiration: Number(data.expiration ?? 0)
+  };
+}
+
+export async function fetchGmailHistoryAddedMessages(
+  accessToken: string,
+  startHistoryId: string
+): Promise<{ messages: FetchedGmailMessage[]; latestHistoryId: string; expired: boolean }> {
+  const params = new URLSearchParams({
+    startHistoryId: startHistoryId.trim(),
+    historyTypes: "messageAdded",
+    maxResults: "50"
+  });
+  const url = `https://gmail.googleapis.com/gmail/v1/users/me/history?${params.toString()}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    cache: "no-store"
+  });
+  if (res.status === 404) {
+    return { messages: [], latestHistoryId: "", expired: true };
+  }
+  if (!res.ok) {
+    throw new Error(`GMAIL_HISTORY_HTTP_${res.status}`);
+  }
+  const data = (await res.json()) as {
+    historyId?: string;
+    history?: Array<{ messagesAdded?: Array<{ message?: { id?: string; threadId?: string } }> }>;
+  };
+
+  const seenIds = new Set<string>();
+  const addedIds: string[] = [];
+  for (const h of data.history ?? []) {
+    for (const added of h.messagesAdded ?? []) {
+      const id = added.message?.id?.trim();
+      if (id && !seenIds.has(id) && SAFE_GMAIL_ENTITY_ID.test(id)) {
+        seenIds.add(id);
+        addedIds.push(id);
+      }
+    }
+  }
+
+  const messages: FetchedGmailMessage[] = [];
+  for (const id of addedIds.slice(0, 15)) {
+    try {
+      const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=full`;
+      const msg = await gmailFetchWithBackoff<GmailMessage>(msgUrl, accessToken);
+      const headers = msg.payload?.headers ?? [];
+      const headerVal = (name: string) =>
+        headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value?.trim() ?? "";
+      const snippet = normalizeWhitespace(decodeHtmlEntities(msg.snippet ?? ""));
+      const plain = findPart(msg.payload, "text/plain");
+      const html = plain ? "" : findPart(msg.payload, "text/html");
+      const body = plain ? decodeHtmlEntities(plain) : (html ? stripHtml(html) : snippet);
+      const listUnsubscribe = headerVal("List-Unsubscribe");
+      const precedence = headerVal("Precedence").toLowerCase();
+      const autoSubmitted = headerVal("Auto-Submitted").toLowerCase();
+      messages.push({
+        externalId: (msg.threadId || msg.id).trim(),
+        messageId: msg.id,
+        sender: headerVal("From"),
+        subject: headerVal("Subject"),
+        body,
+        snippet,
+        receivedAtMillis: Number(msg.internalDate ?? "0") || Date.now(),
+        labels: msg.labelIds ?? [],
+        isBulk: Boolean(
+          listUnsubscribe ||
+          precedence === "bulk" ||
+          precedence === "list" ||
+          precedence === "junk" ||
+          (autoSubmitted && autoSubmitted !== "no")
+        )
+      });
+    } catch {
+      // Skip deleted/transient message fetch errors safely.
+    }
+  }
+
+  return {
+    messages,
+    latestHistoryId: String(data.historyId ?? startHistoryId),
+    expired: false
+  };
+}

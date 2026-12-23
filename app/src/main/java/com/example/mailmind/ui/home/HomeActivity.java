@@ -393,7 +393,9 @@ public class HomeActivity extends AppCompatActivity {
                     TaskTypeClassifier.CAT_MEETING,
                     TaskTypeClassifier.CAT_IMPORTANT_WORK
             };
-            for (String cat : categories) {
+            String[] shortLabels = new String[]{"Test", "Intv", "Pay", "Meet", "Task"};
+            for (int c = 0; c < categories.length; c++) {
+                String cat = categories[c];
                 int d = 0, p = 0, o = 0;
                 for (ReminderItem item : inRange) {
                     if (!cat.equals(item.taskCategory)) {
@@ -403,7 +405,7 @@ public class HomeActivity extends AppCompatActivity {
                     else if (item.deadlineMillis < now) o++;
                     else p++;
                 }
-                buckets.add(new BarBucket(TaskTypeClassifier.displayLabel(cat).substring(0, 4), d, p, o));
+                buckets.add(new BarBucket(shortLabels[c], d, p, o));
             }
         } else if (chartRange == RANGE_MONTH) {
             for (int w = 0; w < 5; w++) {

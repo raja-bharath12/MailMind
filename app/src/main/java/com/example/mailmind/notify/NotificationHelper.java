@@ -124,21 +124,42 @@ public final class NotificationHelper {
                 ? context.getString(R.string.action_yes_completed)
                 : context.getString(R.string.action_done);
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, Constants.CHANNEL_HIGH_ID)
+        String channelId;
+        int compatPriority;
+        if (Constants.ALERT_KIND_MORNING.equals(alertKind)
+                && item.priority == com.example.mailmind.analysis.PriorityScorer.Priority.LOW) {
+            channelId = Constants.CHANNEL_DIGEST_ID;
+            compatPriority = NotificationCompat.PRIORITY_LOW;
+        } else if (item.priority == com.example.mailmind.analysis.PriorityScorer.Priority.HIGH
+                || Constants.ALERT_KIND_FOLLOWUP.equals(alertKind)) {
+            channelId = Constants.CHANNEL_HIGH_ID;
+            compatPriority = NotificationCompat.PRIORITY_MAX;
+        } else if (item.priority == com.example.mailmind.analysis.PriorityScorer.Priority.LOW) {
+            channelId = Constants.CHANNEL_DIGEST_ID;
+            compatPriority = NotificationCompat.PRIORITY_LOW;
+        } else {
+            channelId = Constants.CHANNEL_NORMAL_ID;
+            compatPriority = NotificationCompat.PRIORITY_DEFAULT;
+        }
+
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(R.drawable.ic_bell)
                 .setColor(ContextCompat.getColor(context, R.color.color_primary))
                 .setContentTitle(senderLabel)
                 .setContentText(messageBody)
                 .setStyle(messagingStyle)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setPriority(compatPriority)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-                .setDefaults(NotificationCompat.DEFAULT_ALL)
-                .setVibrate(HEADS_UP_VIBRATION)
                 .setAutoCancel(true)
                 .setContentIntent(contentPendingIntent)
                 .addAction(0, doneLabel, doneIntent)
                 .addAction(0, context.getString(R.string.action_snooze_1h), snoozeIntent)
                 .addAction(0, context.getString(R.string.action_remove), removeIntent);
+
+        if (Constants.CHANNEL_HIGH_ID.equals(channelId)) {
+            builder.setDefaults(NotificationCompat.DEFAULT_ALL)
+                    .setVibrate(HEADS_UP_VIBRATION);
+        }
 
         NotificationManagerCompat.from(context).notify(notificationId, builder.build());
     }

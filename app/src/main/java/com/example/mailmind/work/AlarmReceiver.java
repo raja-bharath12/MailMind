@@ -9,6 +9,7 @@ import com.example.mailmind.data.db.AppDatabase;
 import com.example.mailmind.data.db.NotificationEntry;
 import com.example.mailmind.data.db.ReminderDao;
 import com.example.mailmind.data.db.ReminderItem;
+import com.example.mailmind.notify.NotificationDedupStore;
 import com.example.mailmind.notify.NotificationHelper;
 import com.example.mailmind.util.Constants;
 import com.example.mailmind.util.DateUtils;
@@ -100,6 +101,10 @@ public class AlarmReceiver extends BroadcastReceiver {
         }
 
         long now = System.currentTimeMillis();
+        // Deduplicate against server-sent FCM alerts so the same reminder event never fires twice.
+        if (!NotificationDedupStore.markAndCheckFirst(appContext, item.id, alertKind, now)) {
+            return;
+        }
         String dueLabel = DateUtils.formatDeadline(item.deadlineMillis, now);
         String messageBody;
         if (Constants.ALERT_KIND_MORNING.equals(alertKind)) {

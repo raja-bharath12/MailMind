@@ -52,6 +52,24 @@ public class DateExtractorTest {
     }
 
     @Test
+    public void extract_preservesExplicitTimeOnDayMonthDate() {
+        DateExtractor.ExtractedDate result = extractor.extract(
+                "DBMS assignment",
+                "Submit the assignment before 28/12/2026 at 5:30 PM on the portal.",
+                anchor
+        );
+        assertNotNull(result);
+        java.time.ZonedDateTime parsed = java.time.Instant.ofEpochMilli(result.deadlineMillis)
+                .atZone(java.time.ZoneId.systemDefault());
+        assertEquals(2026, parsed.getYear());
+        assertEquals(12, parsed.getMonthValue());
+        assertEquals(28, parsed.getDayOfMonth());
+        assertEquals(17, parsed.getHour());
+        assertEquals(30, parsed.getMinute());
+        assertFalse(result.isUnsure);
+    }
+
+    @Test
     public void extract_returnsNullWhenNoDatePresent() {
         DateExtractor.ExtractedDate result = extractor.extract(
                 "Welcome to the club",
